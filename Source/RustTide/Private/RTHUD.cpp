@@ -1,0 +1,1063 @@
+#include "RTHUD.h"
+#include "RTKrab.h"
+#include "RTIsland.h"
+#include "RTEffects.h"
+#include "RTWorld.h"
+#include "RTMatch.h"
+#include "RTSave.h"
+#include "RTAudio.h"
+#include "Engine/Canvas.h"
+#include "Engine/Engine.h"
+#include "Engine/Font.h"
+#include "CanvasItem.h"
+#include "GameFramework/PlayerController.h"
+#include "Camera/PlayerCameraManager.h"
+#include "InputCoreTypes.h"
+#include "EngineUtils.h"
+#include "UnrealClient.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Paths.h"
+#include "Kismet/GameplayStatics.h"
+
+#define LOCTEXT_NAMESPACE "RustTide"
+
+namespace
+{
+	const FLinearColor Bone(0.81f, 0.74f, 0.62f);
+	const FLinearColor Mute(0.37f, 0.46f, 0.43f);
+	const FLinearColor Rust(0.63f, 0.13f, 0.03f);
+	const FLinearColor Hazard(0.75f, 0.45f, 0.05f);
+	const FLinearColor Ready(0.23f, 0.72f, 0.26f);
+	const FLinearColor PanelBg(0.004f, 0.012f, 0.014f, 0.72f);
+	const FLinearColor SegLow(0.11f, 0.15f, 0.07f), SegHigh(0.03f, 0.15f, 0.17f), SegStorm(0.02f, 0.08f, 0.16f);
+	// Цвета команд: мы зелёные, они красные, ничей маяк серый
+	const FLinearColor ColOurs(0.3f, 0.8f, 0.35f);
+	const FLinearColor ColTheirs(0.92f, 0.24f, 0.12f);
+	const FLinearColor ColNeutral(0.6f, 0.6f, 0.56f);
+	const FLinearColor ColWater(0.3f, 0.65f, 0.9f);
+	const FLinearColor ColShade(0.004f, 0.012f, 0.014f, 0.82f); // затемнение под меню
+
+	FText Clock(double S)
+	{
+		const int32 T = FMath::Max(0, FMath::CeilToInt(S));
+		return FText::FromString(FString::Printf(TEXT("%d:%02d"), T / 60, T % 60));
+	}
+
+	/** Таймер боя: мм:сс. */
+	FText UiTimer(double S)
+	{
+		const int32 T = FMath::Max(0, FMath::CeilToInt(S));
+		return FText::FromString(FString::Printf(TEXT("%02d:%02d"), T / 60, T % 60));
+	}
+
+	FText Meters(double V, bool bSign)
+	{
+		FString S = FString::Printf(TEXT("%.1f м"), FMath::Abs(V)).Replace(TEXT("."), TEXT(","));
+		if (bSign) S = (V >= 0 ? TEXT("+") : TEXT("−")) + S;
+		return FText::FromString(S);
+	}
+
+	FBox2D UiBox(float X, float Y, float W, float H)
+	{
+		return FBox2D(FVector2D(X, Y), FVector2D(X + W, Y + H));
+	}
+
+	FLinearColor UiOwnerColor(int32 Owner)
+	{
+		return Owner == 0 ? ColOurs : Owner == 1 ? ColTheirs : ColNeutral;
+	}
+
+	/** Первая буква имени маяка: «Причал» → «П». Заглавные через FText — так верно и для кириллицы. */
+	FText UiLetter(const FText& Name)
+	{
+		return FText::FromString(Name.ToUpper().ToString().Left(1));
+	}
+
+	/** Роль машины для карточки на верфи: в какую фазу прилива она сильна. */
+	void UiVehicleRole(ERTVehicleType Type, FText& Role, FText& Hint)
+	{
+		switch (Type)
+		{
+		case ERTVehicleType::Bulldozer:
+			Role = LOCTEXT("HudRoleBulldozer", "ХОЗЯИН ОТЛИВА");
+			Hint = LOCTEXT("HudHintBulldozer", "Глохнет в воде глубже 1 м");
+			break;
+		case ERTVehicleType::Harpoon:
+			Role = LOCTEXT("HudRoleHarpoon", "ОХОТНИК ПРИЛИВА");
+			Hint = LOCTEXT("HudHintHarpoon", "В отлив садится на мель");
+			break;
+		default:
+			Role = LOCTEXT("HudRoleCrab", "АМФИБИЯ");
+			Hint = LOCTEXT("HudHintCrab", "Едет везде, на плаву не стреляет");
+			break;
+		}
+	}
+}
+
+// ---------------------------------------------------------------- рисование
+
+void ARTHUD::Panel(float X, float Y, float W, float H)
+{
+	Canvas->K2_DrawTexture(nullptr, FVector2D(X, Y), FVector2D(W, H), FVector2D::ZeroVector, FVector2D::UnitVector, PanelBg, BLEND_Translucent);
+}
+
+void ARTHUD::FillBox(const FBox2D& Box, const FLinearColor& Col)
+{
+	Canvas->K2_DrawTexture(nullptr, Box.Min, Box.GetSize(), FVector2D::ZeroVector, FVector2D::UnitVector, Col, BLEND_Translucent);
+}
+
+void ARTHUD::Frame(const FBox2D& Box, const FLinearColor& Col, float Thick)
+{
+	DrawLine(Box.Min.X, Box.Min.Y, Box.Max.X, Box.Min.Y, Col, Thick);
+	DrawLine(Box.Max.X, Box.Min.Y, Box.Max.X, Box.Max.Y, Col, Thick);
+	DrawLine(Box.Max.X, Box.Max.Y, Box.Min.X, Box.Max.Y, Col, Thick);
+	DrawLine(Box.Min.X, Box.Max.Y, Box.Min.X, Box.Min.Y, Col, Thick);
+}
+
+void ARTHUD::Bar(float X, float Y, float W, float H, double K, const FLinearColor& Col)
+{
+	FillBox(UiBox(X, Y, W, H), FLinearColor(0.f, 0.f, 0.f, 0.55f));
+	FillBox(UiBox(X, Y, W * (float)FMath::Clamp(K, 0.0, 1.0), H), Col);
+}
+
+void ARTHUD::Text(const FText& S, float X, float Y, const FLinearColor& C, float Scale, bool bCenter, bool bBig, float MaxW)
+{
+	UFont* Font = bBig ? GEngine->GetLargeFont() : GEngine->GetMediumFont();
+	float K = Scale * Ui;
+	float W = 0, H = 0;
+	GetTextSize(S.ToString(), W, H, Font, K);
+	// Не влезает — ужимаем, а не обрезаем (длинные русские слова на узком телефоне)
+	if (MaxW > 0 && W > MaxW)
+	{
+		K *= MaxW / W;
+		W = MaxW;
+	}
+	FCanvasTextItem Item(FVector2D(bCenter ? X - W / 2 : X, Y), S, Font, C);
+	Item.Scale = FVector2D(K, K);
+	Item.EnableShadow(FLinearColor(0, 0, 0, 0.7f));
+	Canvas->DrawItem(Item);
+}
+
+void ARTHUD::TextRight(const FText& S, float RightX, float Y, const FLinearColor& C, float Scale, bool bBig)
+{
+	Text(S, RightX - (float)Measure(S, Scale, bBig).X, Y, C, Scale, false, bBig);
+}
+
+FVector2D ARTHUD::Measure(const FText& S, float Scale, bool bBig) const
+{
+	float W = 0, H = 0;
+	GetTextSize(S.ToString(), W, H, bBig ? GEngine->GetLargeFont() : GEngine->GetMediumFont(), Scale * Ui);
+	return FVector2D(W, H);
+}
+
+float ARTHUD::LineH(float Scale, bool bBig) const
+{
+	return (float)Measure(FText::FromString(TEXT("ЯgЙ")), Scale, bBig).Y;
+}
+
+void ARTHUD::Circle(const FVector2D& C, float R, const FLinearColor& Col, float Thick, float From, float To)
+{
+	const int32 Seg = 48;
+	for (int32 I = 0; I < Seg; ++I)
+	{
+		const float T0 = (float)I / Seg, T1 = (float)(I + 1) / Seg;
+		if (T1 <= From || T0 >= To) continue;
+		const float A0 = FMath::Max(T0, From) * UE_TWO_PI - UE_HALF_PI;
+		const float A1 = FMath::Min(T1, To) * UE_TWO_PI - UE_HALF_PI;
+		DrawLine(C.X + FMath::Cos(A0) * R, C.Y + FMath::Sin(A0) * R, C.X + FMath::Cos(A1) * R, C.Y + FMath::Sin(A1) * R, Col, Thick);
+	}
+}
+
+void ARTHUD::Disc(const FVector2D& C, float R, const FLinearColor& Col)
+{
+	Canvas->K2_DrawPolygon(nullptr, C, FVector2D(R, R), 32, Col);
+}
+
+void ARTHUD::Wave(const FVector2D& C, float Width, const FLinearColor& Col)
+{
+	// Значок «под водой»: два гребня синусоиды
+	const int32 Seg = 16;
+	const float Amp = 3.f * Ui;
+	auto At = [&C, Width, Amp](float T) { return FVector2D(C.X - Width / 2 + Width * T, C.Y + FMath::Sin(T * UE_TWO_PI * 2) * Amp); };
+	for (int32 I = 0; I < Seg; ++I)
+	{
+		const FVector2D A = At((float)I / Seg);
+		const FVector2D B = At((float)(I + 1) / Seg);
+		DrawLine(A.X, A.Y, B.X, B.Y, Col, 2.f * Ui);
+	}
+}
+
+bool ARTHUD::MenuButton(const FBox2D& Box, const FText& Label, const FText& Sub, const FLinearColor& Col, bool bEnabled)
+{
+	FillBox(Box, bEnabled ? Col : FLinearColor(0.06f, 0.06f, 0.06f, 0.85f));
+	Frame(Box, bEnabled ? FLinearColor(0.85f, 0.8f, 0.7f, 0.75f) : FLinearColor(0.4f, 0.4f, 0.4f, 0.4f), 2.f * Ui);
+	const FVector2D C = Box.GetCenter();
+	const float MaxW = Box.GetSize().X - 20 * Ui;
+	const float L1 = LineH(1.2f, true);
+	const float L2 = Sub.IsEmpty() ? 0.f : LineH(0.75f);
+	const float Top = C.Y - (L1 + L2) / 2;
+	Text(Label, C.X, Top, bEnabled ? Bone : FLinearColor(0.5f, 0.5f, 0.48f), 1.2f, true, true, MaxW);
+	if (!Sub.IsEmpty()) Text(Sub, C.X, Top + L1, FLinearColor(0.81f, 0.74f, 0.62f, bEnabled ? 0.8f : 0.45f), 0.75f, true, false, MaxW);
+	return Hit(Box);
+}
+
+bool ARTHUD::ScreenPoint(const FVector& World, FVector2D& Out, float Margin)
+{
+	APlayerController* PC = GetOwningPlayerController();
+	if (!PC || !PC->PlayerCameraManager) return false;
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const FVector2D Mid(W / 2, H / 2);
+	FVector2D P = Mid;
+	const bool bFront = PC->ProjectWorldLocationToScreen(World, P);
+	if (bFront && P.X >= Margin && P.X <= W - Margin && P.Y >= Margin && P.Y <= H - Margin)
+	{
+		Out = P;
+		return true;
+	}
+	// Вне экрана: направление от центра экрана, прижимаем к краю
+	FVector2D Dir = P - Mid;
+	if (!bFront)
+	{
+		// За спиной: проекции нет, берём направление в осях камеры (вправо, вниз)
+		const FVector Local = PC->PlayerCameraManager->GetCameraRotation().UnrotateVector(World - PC->PlayerCameraManager->GetCameraLocation());
+		Dir = FVector2D(Local.Y, -Local.Z);
+		if (Dir.IsNearlyZero()) Dir = FVector2D(0, 1);
+		// Почти точно сзади — к нижнему краю: «развернись»
+		if (FMath::Abs(Dir.Y) < FMath::Abs(Dir.X) * 0.2f) Dir.Y = FMath::Abs(Dir.X) * 0.2f;
+	}
+	const float Hx = W / 2 - Margin, Hy = H / 2 - Margin;
+	const float Kx = FMath::Abs(Dir.X) > 1e-3f ? Hx / FMath::Abs(Dir.X) : 1e9f;
+	const float Ky = FMath::Abs(Dir.Y) > 1e-3f ? Hy / FMath::Abs(Dir.Y) : 1e9f;
+	Out = Mid + Dir * FMath::Min(Kx, Ky);
+	return false;
+}
+
+// ---------------------------------------------------------------- события и сохранение
+
+void ARTHUD::Bind(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
+{
+	if (!bBound && Tank && Tide)
+	{
+		bBound = true;
+		const bool bShots = FParse::Param(FCommandLine::Get(), TEXT("RTShots"));
+		bDebug = bShots || FParse::Param(FCommandLine::Get(), TEXT("RTDebug"));
+		bNoSave = bShots;
+		Selected = (ERTVehicleType)FMath::Clamp((int32)GetSave()->LastVehicle, 0, 2);
+		// Машина игрока одна на всю игру (после гибели возвращается та же), поэтому подписка одна
+		Tank->OnMessage.AddLambda([this](const FText& T, bool bHit)
+		{
+			if (bHit) { HitMark = T; HitT = 0.9; }
+			else { Toast = T; ToastT = 2.2; }
+		});
+		Tide->OnPhaseChanged.AddLambda([this](const FRTTidePhase& P, int32)
+		{
+			BannerTitle = P.Name;
+			BannerText = P.Hint;
+			BannerT = 3.2;
+		});
+	}
+	if (!bMatchBound && Match)
+	{
+		bMatchBound = true;
+		Match->OnEvent.AddUObject(this, &ARTHUD::OnMatchEvent);
+		Match->OnStateChanged.AddUObject(this, &ARTHUD::OnMatchState);
+	}
+}
+
+void ARTHUD::OnMatchEvent(const FText& Message, bool bGood)
+{
+	FFeedLine Line;
+	Line.Message = Message;
+	Line.bGood = bGood;
+	Feed.Add(Line);
+	while (Feed.Num() > 3) Feed.RemoveAt(0);
+}
+
+void ARTHUD::OnMatchState(ERTMatchState NewState)
+{
+	if (NewState == ERTMatchState::Playing)
+	{
+		bRewardPending = true;
+		Feed.Reset();
+		return;
+	}
+	// Лом за бой — ровно один раз, в момент перехода в «итог»
+	ARTMatch* Match = ARTMatch::Get(this);
+	if (NewState != ERTMatchState::Finished || !bRewardPending || !Match) return;
+	bRewardPending = false;
+	URTSave* Data = GetSave();
+	Data->Scrap += FMath::Max(0, Match->ScrapEarned);
+	Data->MatchesPlayed++;
+	if (Match->Winner == 0) Data->Wins++;
+	StoreSave();
+}
+
+URTSave* ARTHUD::GetSave()
+{
+	if (!Save) Save = URTSave::Load();
+	return Save;
+}
+
+void ARTHUD::StoreSave()
+{
+	if (Save && !bNoSave) Save->Store();
+}
+
+// ---------------------------------------------------------------- ввод меню
+
+void ARTHUD::ReadMenuInput()
+{
+	bPress = false;
+	APlayerController* PC = GetOwningPlayerController();
+	if (!PC) return;
+	// Палец: срабатывает момент касания, а не удержание
+	double Tx = 0, Ty = 0;
+	bool bDown = false;
+	PC->GetInputTouchState(ETouchIndex::Touch1, Tx, Ty, bDown);
+	if (bDown && !bTouchWasDown)
+	{
+		bPress = true;
+		PressAt = FVector2D(Tx, Ty);
+	}
+	bTouchWasDown = bDown;
+	// Мышь на ноутбуке (в эмуляторе Android мышь приходит как палец)
+	if (!bPress && PC->WasInputKeyJustPressed(EKeys::LeftMouseButton))
+	{
+		double Mx = 0, My = 0;
+		if (PC->GetMousePosition(Mx, My))
+		{
+			bPress = true;
+			PressAt = FVector2D(Mx, My);
+		}
+	}
+}
+
+void ARTHUD::ApplyInputMode(ERTMatchState NewState)
+{
+	if (bHaveInputMode && InputModeState == NewState) return;
+	APlayerController* PC = GetOwningPlayerController();
+	if (!PC) return;
+	bHaveInputMode = true;
+	InputModeState = NewState;
+	if (NewState == ERTMatchState::Playing)
+	{
+		// Бой: курсор спрятан, мышь захвачена окном — ей крутят обзор (первый клик только захватывает)
+		PC->bShowMouseCursor = false;
+		PC->SetInputMode(FInputModeGameOnly());
+	}
+	else
+	{
+		// Меню: курсор виден и свободен, клик доходит до HUD и не крутит камеру
+		FInputModeGameAndUI Mode;
+		Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+		Mode.SetHideCursorDuringCapture(false);
+		PC->bShowMouseCursor = true;
+		PC->SetInputMode(Mode);
+	}
+}
+
+bool ARTHUD::Hit(const FBox2D& Box)
+{
+	if (!bPress || !Box.IsInside(PressAt)) return false;
+	bPress = false;
+	return true;
+}
+
+void ARTHUD::UiClick()
+{
+	if (ARTAudio* Audio = ARTAudio::Get(this)) Audio->PlayUI(ERTSound::Click);
+}
+
+void ARTHUD::StartBattle(ARTMatch* Match)
+{
+	URTSave* Data = GetSave();
+	Data->LastVehicle = (uint8)Selected;
+	StoreSave();
+	UiClick();
+	Match->PlayerArmorLevel = Data->ArmorLevel;
+	Match->StartMatch(Selected);
+}
+
+void ARTHUD::BuyArmor()
+{
+	URTSave* Data = GetSave();
+	const int32 Cost = Data->NextArmorCost();
+	if (Cost <= 0 || Data->Scrap < Cost)
+	{
+		// Нельзя: глухой щелчок
+		if (ARTAudio* Audio = ARTAudio::Get(this)) Audio->PlayUI(ERTSound::Click, 0.6f, 0.55f);
+		return;
+	}
+	Data->Scrap -= Cost;
+	Data->ArmorLevel++;
+	StoreSave();
+	UiClick();
+}
+
+// ---------------------------------------------------------------- верфь
+
+void ARTHUD::DrawShipyard(ARTMatch* Match)
+{
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const float Pad = 16 * Ui;
+	URTSave* Data = GetSave();
+	APlayerController* PC = GetOwningPlayerController();
+	const bool bReady = StateAge > 0.3; // клик «В верфь» не должен сразу нажать кнопку на верфи
+	bool bGo = false;
+
+	FillBox(UiBox(0, 0, W, H), ColShade);
+
+	// Заголовок, статистика, лом
+	float Y = H * 0.03f;
+	Text(LOCTEXT("HudTitle", "РЖАВЫЙ ПРИЛИВ"), W / 2, Y, Bone, 2.f, true, true, W * 0.6f);
+	Y += LineH(2.f, true);
+	Text(LOCTEXT("HudShipyard", "ВЕРФЬ · выбери машину"), W / 2, Y, Mute, 0.95f, true);
+	Y += LineH(0.95f) + 14 * Ui;
+	Text(FText::Format(LOCTEXT("HudRecord", "Боёв {0} · побед {1}"), FText::AsNumber(Data->MatchesPlayed), FText::AsNumber(Data->Wins)), Pad, Pad, Mute, 0.85f);
+	TextRight(FText::Format(LOCTEXT("HudScrap", "ЛОМ: {0}"), FText::AsNumber(Data->Scrap)), W - Pad, Pad, Hazard, 1.3f, true);
+
+	// Карточки машин: полоски скорость / броня / урон относительно лучшей из трёх
+	double TopSpeed = 1, TopHp = 1, TopDamage = 1;
+	for (int32 I = 0; I < 3; ++I)
+	{
+		const FRTVehicleSpec& Sp = ARTKrab::Spec((ERTVehicleType)I);
+		TopSpeed = FMath::Max(TopSpeed, Sp.MaxSpeed);
+		TopHp = FMath::Max(TopHp, Sp.MaxHp);
+		TopDamage = FMath::Max(TopDamage, Sp.Damage);
+	}
+	const float Gap = 18 * Ui;
+	const float CardW = FMath::Min((W - 2 * Pad - 2 * Gap) / 3.f, 420 * Ui);
+	const float RowW = CardW * 3 + Gap * 2;
+	const float X0 = (W - RowW) / 2;
+	const float LName = LineH(1.5f, true), LStat = LineH(0.85f), LRole = LineH(1.f, true);
+	const float BarH = 8 * Ui;
+	const float CardH = 14 * Ui + LName + 12 * Ui + 3 * (LStat + 3 * Ui + BarH + 12 * Ui) + 6 * Ui + LRole + 4 * Ui + LStat + 16 * Ui;
+	const float CardY = FMath::Max(Y, H * 0.17f);
+	for (int32 I = 0; I < 3; ++I)
+	{
+		const ERTVehicleType VType = (ERTVehicleType)I;
+		const FRTVehicleSpec& Sp = ARTKrab::Spec(VType);
+		const FBox2D Card = UiBox(X0 + I * (CardW + Gap), CardY, CardW, CardH);
+		if (bReady && Hit(Card) && Selected != VType)
+		{
+			Selected = VType;
+			UiClick();
+		}
+		const bool bSel = Selected == VType;
+		const FLinearColor Accent = bSel ? Hazard : Bone;
+		FillBox(Card, bSel ? FLinearColor(0.06f, 0.07f, 0.04f, 0.92f) : PanelBg);
+		Frame(Card, bSel ? Hazard : FLinearColor(0.8f, 0.75f, 0.65f, 0.25f), (bSel ? 3.f : 1.5f) * Ui);
+
+		const float Cx = Card.Min.X + 16 * Ui, Cw = CardW - 32 * Ui;
+		float Cy = Card.Min.Y + 14 * Ui;
+		TextRight(FText::AsNumber(I + 1), Card.Max.X - 12 * Ui, Cy, Mute, 0.85f); // клавиша 1 / 2 / 3
+		Text(Sp.Name.ToUpper(), Cx, Cy, Accent, 1.5f, false, true, Cw - 24 * Ui);
+		Cy += LName + 12 * Ui;
+
+		struct FStat { FText Label; double Value; double Top; FText Shown; };
+		const FStat Stats[3] = {
+			{ LOCTEXT("HudStatSpeed", "скорость"), Sp.MaxSpeed, TopSpeed, FText::Format(LOCTEXT("HudKmh", "{0} км/ч"), FText::AsNumber(FMath::RoundToInt(Sp.MaxSpeed * 3.6))) },
+			{ LOCTEXT("HudStatArmor", "броня"), Sp.MaxHp, TopHp, FText::AsNumber(FMath::RoundToInt(Sp.MaxHp)) },
+			{ LOCTEXT("HudStatDamage", "урон"), Sp.Damage, TopDamage, FText::AsNumber(FMath::RoundToInt(Sp.Damage)) },
+		};
+		for (const FStat& St : Stats)
+		{
+			Text(St.Label, Cx, Cy, Mute, 0.85f);
+			TextRight(St.Shown, Cx + Cw, Cy, Bone, 0.85f);
+			Cy += LStat + 3 * Ui;
+			Bar(Cx, Cy, Cw, BarH, St.Value / St.Top, Accent);
+			Cy += BarH + 12 * Ui;
+		}
+		Cy += 6 * Ui;
+		FText Role, Hint;
+		UiVehicleRole(VType, Role, Hint);
+		Text(Role, Cx, Cy, Accent, 1.f, false, true, Cw);
+		Cy += LRole + 4 * Ui;
+		Text(Hint, Cx, Cy, Bone, 0.85f, false, false, Cw);
+	}
+
+	// Кнопки: улучшение брони и «В бой»
+	const float BtnH = LineH(1.2f, true) + LineH(0.75f) + 24 * Ui;
+	const float BtnY = CardY + CardH + 20 * Ui;
+	const int32 ArmorLvl = Data->ArmorLevel;
+	const int32 Cost = Data->NextArmorCost();
+	const bool bCanBuy = Cost > 0 && Data->Scrap >= Cost;
+	const FText UpLabel = Cost > 0
+		? FText::Format(LOCTEXT("HudArmorBuy", "БРОНЯ +20 % · ур. {0}/3 · цена {1} лома"), FText::AsNumber(ArmorLvl), FText::AsNumber(Cost))
+		: FText::Format(LOCTEXT("HudArmorMax", "БРОНЯ · ур. {0}/3 · максимум"), FText::AsNumber(ArmorLvl));
+	const FText UpSub = Cost <= 0
+		? FText::Format(LOCTEXT("HudArmorNowMax", "прочность всех машин +{0} %"), FText::AsNumber(ArmorLvl * 20))
+		: bCanBuy
+			? FText::Format(LOCTEXT("HudArmorNow", "сейчас +{0} % · клавиша U"), FText::AsNumber(ArmorLvl * 20))
+			: FText::Format(LOCTEXT("HudArmorLack", "не хватает {0} лома · сейчас +{1} %"), FText::AsNumber(Cost - Data->Scrap), FText::AsNumber(ArmorLvl * 20));
+	const FBox2D UpBox = UiBox(X0, BtnY, RowW * 0.6f, BtnH);
+	if (MenuButton(UpBox, UpLabel, UpSub, FLinearColor(0.03f, 0.15f, 0.17f, 0.9f), bCanBuy) && bReady) BuyArmor();
+
+	const FBox2D GoBox = UiBox(X0 + RowW * 0.63f, BtnY, RowW * 0.37f, BtnH);
+	if (MenuButton(GoBox, LOCTEXT("HudGo", "В БОЙ"), LOCTEXT("HudGoSub", "Enter"), FLinearColor(0.63f, 0.13f, 0.03f, 0.9f), true) && bReady) bGo = true;
+
+	// Как играть
+	float Hy = FMath::Max(BtnY + BtnH + 16 * Ui, H - Pad - 3 * LineH(0.8f) - 8 * Ui);
+	const float MaxW = W - 2 * Pad;
+	Text(FText::Format(LOCTEXT("HudGoal", "Цель: захватывай маяки и держи их — каждый маяк приносит очки. Бой {0} минут или до {1} очков."),
+		FText::AsNumber(FMath::RoundToInt(ARTMatch::MatchLength / 60)), FText::AsNumber(FMath::RoundToInt(ARTMatch::ScoreToWin))), W / 2, Hy, Bone, 0.8f, true, false, MaxW);
+	Hy += LineH(0.8f) + 4 * Ui;
+	Text(LOCTEXT("HudHowPhone", "Телефон: слева — ехать, справа — обзор, кнопки ОГОНЬ · ПРИЦЕЛ · ВИД"), W / 2, Hy, Mute, 0.8f, true, false, MaxW);
+	Hy += LineH(0.8f) + 4 * Ui;
+	Text(LOCTEXT("HudHowKeys", "Клавиатура: W A S D — ехать, мышь — обзор, ЛКМ — огонь, ПКМ — прицел · на верфи 1 2 3 — машина, U — броня, Enter — в бой"), W / 2, Hy, Mute, 0.8f, true, false, MaxW);
+
+	// Клавиатура для проверки на ноутбуке
+	if (PC && bReady)
+	{
+		const FKey Digits[3] = { EKeys::One, EKeys::Two, EKeys::Three };
+		for (int32 I = 0; I < 3; ++I)
+		{
+			if (PC->WasInputKeyJustPressed(Digits[I]) && Selected != (ERTVehicleType)I)
+			{
+				Selected = (ERTVehicleType)I;
+				UiClick();
+			}
+		}
+		if (PC->WasInputKeyJustPressed(EKeys::U)) BuyArmor();
+		if (PC->WasInputKeyJustPressed(EKeys::Enter)) bGo = true;
+	}
+	if (bGo) StartBattle(Match);
+}
+
+// ---------------------------------------------------------------- итог боя
+
+void ARTHUD::DrawResult(ARTMatch* Match)
+{
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const float Pad = 16 * Ui;
+	URTSave* Data = GetSave();
+	const bool bReady = StateAge > 1.0; // палец, стрелявший в последнюю секунду, не жмёт кнопку сам
+	FillBox(UiBox(0, 0, W, H), ColShade);
+
+	FText Title = LOCTEXT("HudDraw", "НИЧЬЯ");
+	FLinearColor TitleCol = Hazard;
+	if (Match->Winner == 0) { Title = LOCTEXT("HudWin", "ПОБЕДА"); TitleCol = Ready; }
+	else if (Match->Winner == 1) { Title = LOCTEXT("HudLose", "ПОРАЖЕНИЕ"); TitleCol = FLinearColor(0.9f, 0.2f, 0.08f); }
+
+	float Y = H * 0.07f;
+	Text(Title, W / 2, Y, TitleCol, 3.f, true, true, W - 2 * Pad);
+	Y += LineH(3.f, true) + 4 * Ui;
+	Text(FText::Format(LOCTEXT("HudFinalScore", "МЫ {0} : {1} ОНИ"), FText::AsNumber(FMath::FloorToInt(Match->Score[0])), FText::AsNumber(FMath::FloorToInt(Match->Score[1]))),
+		W / 2, Y, Bone, 1.5f, true, true);
+	Y += LineH(1.5f, true) + 16 * Ui;
+	const FText Lines[3] = {
+		FText::Format(LOCTEXT("HudKills", "Уничтожено врагов: {0}"), FText::AsNumber(Match->Kills)),
+		FText::Format(LOCTEXT("HudDeaths", "Потеряно машин: {0}"), FText::AsNumber(Match->Deaths)),
+		FText::Format(LOCTEXT("HudCaptured", "Захвачено маяков: {0}"), FText::AsNumber(Match->BeaconsCaptured)),
+	};
+	for (const FText& L : Lines)
+	{
+		Text(L, W / 2, Y, Bone, 1.05f, true);
+		Y += LineH(1.05f) + 6 * Ui;
+	}
+	Y += 10 * Ui;
+	Text(FText::Format(LOCTEXT("HudScrapEarned", "ЛОМ +{0}"), FText::AsNumber(Match->ScrapEarned)), W / 2, Y, Hazard, 2.f, true, true);
+	Y += LineH(2.f, true);
+	Text(FText::Format(LOCTEXT("HudScrapTotal", "Всего лома: {0} · боёв {1}, побед {2}"), FText::AsNumber(Data->Scrap), FText::AsNumber(Data->MatchesPlayed), FText::AsNumber(Data->Wins)),
+		W / 2, Y, Mute, 0.9f, true);
+	Y += LineH(0.9f) + 20 * Ui;
+
+	const float Bw = FMath::Min(380 * Ui, W * 0.5f);
+	const float Bh = LineH(1.2f, true) + LineH(0.75f) + 24 * Ui;
+	const FBox2D Btn = UiBox(W / 2 - Bw / 2, FMath::Min(Y, H - Bh - Pad), Bw, Bh);
+	bool bGo = MenuButton(Btn, LOCTEXT("HudToShipyard", "В ВЕРФЬ"), LOCTEXT("HudToShipyardSub", "улучшить броню и выбрать машину · Enter"), FLinearColor(0.03f, 0.15f, 0.17f, 0.9f), bReady);
+	APlayerController* PC = GetOwningPlayerController();
+	if (PC && PC->WasInputKeyJustPressed(EKeys::Enter)) bGo = true;
+	if (bGo && bReady)
+	{
+		UiClick();
+		Match->ReturnToShipyard();
+	}
+}
+
+// ---------------------------------------------------------------- бой
+
+void ARTHUD::DrawScope()
+{
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const FVector2D C(W / 2, H / 2);
+	const float R = FMath::Min(H * 0.42f, W * 0.4f);
+	const FLinearColor Black(0.f, 0.f, 0.f, 1.f);
+	// Чёрная рамка оптики: полосы слева и справа от круга
+	const int32 Strips = 160;
+	for (int32 I = 0; I < Strips; ++I)
+	{
+		const float Y0 = H * I / Strips, Y1 = H * (I + 1) / Strips;
+		const float Dy = FMath::Abs((Y0 + Y1) / 2 - C.Y);
+		const float Half = Dy < R ? FMath::Sqrt(R * R - Dy * Dy) : 0.f;
+		Canvas->K2_DrawTexture(nullptr, FVector2D(0, Y0), FVector2D(C.X - Half, Y1 - Y0 + 1), FVector2D::ZeroVector, FVector2D::UnitVector, Black);
+		Canvas->K2_DrawTexture(nullptr, FVector2D(C.X + Half, Y0), FVector2D(W - C.X - Half, Y1 - Y0 + 1), FVector2D::ZeroVector, FVector2D::UnitVector, Black);
+	}
+	Circle(C, R, FLinearColor(0, 0, 0, 0.8f), 6.f);
+	const FLinearColor Ret(0.02f, 0.025f, 0.02f, 0.9f);
+	DrawLine(C.X - R, C.Y, C.X + R, C.Y, Ret, 2.f);
+	DrawLine(C.X, C.Y, C.X, C.Y + R, Ret, 2.f);
+	for (int32 K = 1; K <= 4; ++K) DrawLine(C.X - 8, C.Y + K * 22, C.X + 8, C.Y + K * 22, Ret, 2.f);
+}
+
+void ARTHUD::DrawTouch(ARTKrab* Tank)
+{
+	const FRTTouchLayout L = FRTTouchLayout::For(FVector2D(Canvas->ClipX, Canvas->ClipY));
+	const float Lh = LineH(0.9f);
+	auto Button = [this, Lh](const FBox2D& B, const FText& S, const FLinearColor& Col)
+	{
+		const FVector2D C = B.GetCenter();
+		const float R = B.GetSize().X / 2;
+		Canvas->K2_DrawTexture(nullptr, B.Min, B.GetSize(), FVector2D::ZeroVector, FVector2D::UnitVector, Col, BLEND_Translucent);
+		Circle(C, R, FLinearColor(0.8f, 0.75f, 0.65f, 0.5f), 2.f);
+		Text(S, C.X, C.Y - Lh / 2, Bone, 0.9f, true, false, B.GetSize().X - 8 * Ui);
+	};
+	Button(L.Fire, LOCTEXT("Fire", "ОГОНЬ"), FLinearColor(0.63f, 0.13f, 0.03f, 0.55f));
+	Button(L.Scope, LOCTEXT("ScopeBtn", "ПРИЦЕЛ"), PanelBg);
+	Button(L.View, LOCTEXT("ViewBtn", "ВИД"), PanelBg);
+	if (Tank->StickOrigin)
+	{
+		const FVector2D O = *Tank->StickOrigin;
+		Circle(O, L.StickRadius, FLinearColor(0.8f, 0.75f, 0.65f, 0.45f), 2.f);
+		FVector2D D = Tank->StickPoint - O;
+		if (D.Size() > L.StickRadius) D = D.GetSafeNormal() * L.StickRadius;
+		Circle(O + D, L.StickRadius * 0.38f, FLinearColor(0.8f, 0.75f, 0.65f, 0.8f), 4.f);
+	}
+	else
+	{
+		Text(LOCTEXT("DriveHint", "ЕХАТЬ"), Canvas->ClipX * 0.15f, Canvas->ClipY * 0.78f, FLinearColor(0.8f, 0.75f, 0.65f, 0.6f), 0.9f, true);
+	}
+	// Отладочная кнопка смены фазы — только с ключом -RTDebug или -RTShots
+	if (bDebug)
+	{
+		Panel(L.Skip.Min.X, L.Skip.Min.Y, L.Skip.GetSize().X, L.Skip.GetSize().Y);
+		Text(LOCTEXT("Skip", "Фаза ›"), L.Skip.GetCenter().X, L.Skip.GetCenter().Y - LineH(0.85f) / 2, Bone, 0.85f, true);
+	}
+}
+
+void ARTHUD::DrawScoreboard(ARTMatch* Match)
+{
+	const float W = Canvas->ClipX;
+	const float Pad = 16 * Ui;
+	const float Pw = FMath::Min(360 * Ui, W * 0.34f);
+	const float L1 = LineH(1.3f, true), L2 = LineH(1.f, true);
+	const float Bh = 5 * Ui;
+	const float Ph = 8 * Ui + L1 + 2 * Ui + L2 + 8 * Ui + Bh + 10 * Ui;
+	const float Px = W / 2 - Pw / 2, Py = Pad;
+	Panel(Px, Py, Pw, Ph);
+
+	// Таймер: последние 30 секунд — жёлтым
+	float Y = Py + 8 * Ui;
+	Text(UiTimer(Match->TimeLeft), W / 2, Y, Match->TimeLeft < 30 ? Hazard : Bone, 1.3f, true, true);
+	Y += L1 + 2 * Ui;
+
+	// Счёт: «МЫ 123 : 98 ОНИ»
+	TextRight(FText::Format(LOCTEXT("HudUs", "МЫ {0}"), FText::AsNumber(FMath::FloorToInt(Match->Score[0]))), W / 2 - 12 * Ui, Y, ColOurs, 1.f, true);
+	Text(FText::FromString(TEXT(":")), W / 2, Y, Bone, 1.f, true, true);
+	Text(FText::Format(LOCTEXT("HudThem", "{0} ОНИ"), FText::AsNumber(FMath::FloorToInt(Match->Score[1]))), W / 2 + 12 * Ui, Y, ColTheirs, 1.f, false, true);
+	Y += L2 + 8 * Ui;
+
+	// Полоса до победы: наша растёт от середины влево, их — вправо
+	const float Half = Pw / 2 - 14 * Ui;
+	const float Ko = (float)FMath::Clamp(Match->Score[0] / ARTMatch::ScoreToWin, 0.0, 1.0);
+	const float Kt = (float)FMath::Clamp(Match->Score[1] / ARTMatch::ScoreToWin, 0.0, 1.0);
+	FillBox(UiBox(W / 2 - Half, Y, Half * 2, Bh), FLinearColor(0.f, 0.f, 0.f, 0.55f));
+	FillBox(UiBox(W / 2 - Half * Ko, Y, Half * Ko, Bh), ColOurs);
+	FillBox(UiBox(W / 2, Y, Half * Kt, Bh), ColTheirs);
+	DrawLine(W / 2, Y - 3 * Ui, W / 2, Y + Bh + 3 * Ui, Bone, 1.5f * Ui);
+
+	// Маяки под табло: цвет — чей маяк, дуга — ход захвата, волна — маяк под водой
+	const float R = 20 * Ui;
+	const float Cy = Py + Ph + 12 * Ui + R;
+	const int32 N = Match->Beacons.Num();
+	const float LetterH = LineH(1.f, true);
+	for (int32 I = 0; I < N; ++I)
+	{
+		const FRTBeacon& B = Match->Beacons[I];
+		const FVector2D C(W / 2 + (I - (N - 1) / 2.f) * R * 3.4f, Cy);
+		const FLinearColor Col = UiOwnerColor(B.Owner);
+		Disc(C, R, FLinearColor(0.01f, 0.02f, 0.02f, 0.85f));
+		Circle(C, R, Col, 3.f * Ui);
+		const bool bSettled = (B.Owner == 0 && B.Capture >= 0.999) || (B.Owner == 1 && B.Capture <= -0.999);
+		if (!bSettled && FMath::Abs(B.Capture) > 0.01)
+		{
+			Circle(C, R + 5 * Ui, B.Capture > 0 ? ColOurs : ColTheirs, 3.f * Ui, 0.f, FMath::Min(1.f, (float)FMath::Abs(B.Capture)));
+		}
+		Text(UiLetter(B.Name), C.X, C.Y - LetterH / 2, Col, 1.f, true, true);
+		if (B.bFlooded) Wave(FVector2D(C.X, C.Y + R + 10 * Ui), R * 1.6f, ColWater);
+	}
+}
+
+void ARTHUD::DrawMarkers(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
+{
+	APlayerController* PC = GetOwningPlayerController();
+	if (!PC) return;
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const FVector Me = Tank->GetActorLocation();
+
+	// Полоски прочности над машинами в кадре: свои зелёные, чужие красные
+	for (TActorIterator<ARTKrab> It(GetWorld()); It; ++It)
+	{
+		const ARTKrab* V = *It;
+		if (V == Tank || !V->bAlive || !V->HasActorBegunPlay() || V->IsHidden()) continue;
+		if (FVector::Dist(V->GetActorLocation(), Me) / RT::M > 320) continue;
+		FVector2D P = FVector2D::ZeroVector;
+		if (!PC->ProjectWorldLocationToScreen(V->CenterUE() + FVector(0, 0, 3 * RT::M), P)) continue;
+		if (P.X < 0 || P.X > W || P.Y < 0 || P.Y > H) continue;
+		const float Bw = 60 * Ui, Bh = 7 * Ui;
+		const double K = V->Hp / FMath::Max(1.0, V->MaxHp());
+		FillBox(UiBox(P.X - Bw / 2 - Ui, P.Y - Ui, Bw + 2 * Ui, Bh + 2 * Ui), FLinearColor(0.f, 0.f, 0.f, 0.6f));
+		FillBox(UiBox(P.X - Bw / 2, P.Y, Bw * (float)FMath::Clamp(K, 0.0, 1.0), Bh), V->Team == Tank->Team ? ColOurs : ColTheirs);
+	}
+
+	// Маяки в мире: буква и расстояние; за краем экрана — прижаты к краю
+	const float LetterH = LineH(0.8f, true);
+	for (const FRTBeacon& B : Match->Beacons)
+	{
+		const double Base = FMath::Max(RT::GroundHeight(B.X, B.Z), Tide->Level());
+		const FVector Spot = RT::ToUE(B.X, Base + 8, B.Z);
+		FVector2D P = FVector2D::ZeroVector;
+		const bool bOnScreen = ScreenPoint(Spot, P, 44 * Ui);
+		const FLinearColor Col = UiOwnerColor(B.Owner);
+		const float R = (bOnScreen ? 15.f : 12.f) * Ui;
+		Disc(P, R, FLinearColor(0.01f, 0.02f, 0.02f, 0.75f));
+		Circle(P, R, Col, 2.5f * Ui);
+		Text(UiLetter(B.Name), P.X, P.Y - LetterH / 2, Col, 0.8f, true, true);
+		const int32 Dm = FMath::RoundToInt(FVector::Dist2D(Spot, Me) / RT::M);
+		Text(FText::Format(LOCTEXT("HudDist", "{0} м"), FText::AsNumber(Dm)), P.X, P.Y + R + 2 * Ui, Bone, 0.75f, true);
+	}
+}
+
+void ARTHUD::DrawFeed(float Top)
+{
+	const float W = Canvas->ClipX;
+	const float Pad = 16 * Ui;
+	const float L = LineH(0.85f);
+	float Y = Top;
+	for (const FFeedLine& Line : Feed)
+	{
+		// 4 с видно, потом за секунду гаснет
+		const float A = FMath::Clamp(5.f - (float)Line.Age, 0.f, 1.f);
+		const float Bw = FMath::Min((float)Measure(Line.Message, 0.85f).X + 20 * Ui, W * 0.4f);
+		FillBox(UiBox(W - Pad - Bw, Y, Bw, L + 8 * Ui), FLinearColor(PanelBg.R, PanelBg.G, PanelBg.B, PanelBg.A * A));
+		FLinearColor C = Line.bGood ? ColOurs : ColTheirs;
+		C.A = A;
+		Text(Line.Message, W - Pad - Bw + 10 * Ui, Y + 4 * Ui, C, 0.85f, false, false, Bw - 20 * Ui);
+		Y += L + 12 * Ui;
+	}
+}
+
+void ARTHUD::DrawRespawn(ARTMatch* Match)
+{
+	if (Match->PlayerRespawnIn <= 0) return;
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const float L1 = LineH(2.f, true), L2 = LineH(1.1f);
+	const float Bh = L1 + L2 + 40 * Ui;
+	const float Y0 = H * 0.45f - Bh / 2;
+	FillBox(UiBox(0, Y0, W, Bh), FLinearColor(0.05f, 0.005f, 0.f, 0.6f));
+	Text(LOCTEXT("HudWrecked", "МАШИНА ПОДБИТА"), W / 2, Y0 + 14 * Ui, FLinearColor(0.9f, 0.2f, 0.08f), 2.f, true, true);
+	Text(FText::Format(LOCTEXT("HudRespawnIn", "Снова в бою через {0} с — на своей базе"), FText::AsNumber(FMath::CeilToInt(Match->PlayerRespawnIn))),
+		W / 2, Y0 + 20 * Ui + L1, Bone, 1.1f, true, false, W - 32 * Ui);
+}
+
+void ARTHUD::DrawMatch(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
+{
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const float Pad = 16 * Ui;
+
+	// Оптика и прицел (пока машина цела)
+	if (Tank->bAlive)
+	{
+		if (Tank->View == ERTView::Scope)
+		{
+			DrawScope();
+			Text(FText::FromString(FString::Printf(TEXT("×%.0f    %.0f м"), Tank->ScopeZoom(), Tank->AimDist)), W / 2, H / 2 + FMath::Min(H * 0.42f, W * 0.4f) * 0.55f, FLinearColor(0.55f, 0.8f, 0.42f), 1.f, true);
+		}
+		else
+		{
+			DrawLine(W / 2 - 9 * Ui, H / 2, W / 2 + 9 * Ui, H / 2, Bone, 2.f);
+			DrawLine(W / 2, H / 2 - 9 * Ui, W / 2, H / 2 + 9 * Ui, Bone, 2.f);
+			Text(FText::FromString(FString::Printf(TEXT("%.0f м"), Tank->AimDist)), W / 2 + 14 * Ui, H / 2 + 8 * Ui, Bone, 0.85f);
+		}
+
+		// Круг сведения: где упадёт снаряд и насколько широк разброс; дуга — перезарядка
+		FVector2D Screen = FVector2D::ZeroVector;
+		APlayerController* PC = GetOwningPlayerController();
+		if (PC && PC->PlayerCameraManager && PC->ProjectWorldLocationToScreen(Tank->ImpactUE, Screen))
+		{
+			const FVector CamLoc = PC->PlayerCameraManager->GetCameraLocation();
+			const float Fov = PC->PlayerCameraManager->GetFOVAngle();
+			const double CamDist = FVector::Dist(CamLoc, Tank->ImpactUE) / RT::M;
+			const double WorldR = FMath::Max(0.25, Tank->Spread * Tank->ImpactDist);
+			const float Px = WorldR / (CamDist * FMath::Tan(FMath::DegreesToRadians(Fov) / 2)) * (W / 2);
+			const float R = FMath::Clamp(Px, 13.f * Ui, H * 0.3f);
+			const bool bBlocked = !Tank->CanShoot() || !Tank->bInRange;
+			const double ReadyK = bBlocked ? 0 : 1 - Tank->Reload / Tank->ReloadTime();
+			const FLinearColor Col = bBlocked ? Rust : Tank->Reload > 0 ? Hazard : Ready;
+			Circle(Screen, R, FLinearColor(0.8f, 0.75f, 0.65f, 0.25f), 2.f);
+			Circle(Screen, R, Col, 2.5f, 0.f, bBlocked ? 1.f : ReadyK);
+		}
+	}
+
+	if (Match) DrawMarkers(Tank, Tide, Match);
+
+	// Машина: имя, состояние, прочность, скорость, вода
+	{
+		const float Pw = FMath::Min(320 * Ui, W * 0.3f);
+		const float L1 = LineH(1.1f, true), L2 = LineH(0.85f);
+		const float HpH = 10 * Ui;
+		const float Ph = 10 * Ui + L1 + 6 * Ui + HpH + 6 * Ui + 2 * L2 + 12 * Ui;
+		Panel(Pad, Pad, Pw, Ph);
+		FText StateText = LOCTEXT("Land", "СУША");
+		FLinearColor StateCol(0.4f, 0.55f, 0.25f);
+		switch (Tank->State)
+		{
+		case ERTTankState::Wade: StateText = LOCTEXT("Wade", "ВБРОД"); StateCol = FLinearColor(0.2f, 0.6f, 0.7f); break;
+		case ERTTankState::Float:
+			StateText = Tank->CanShoot() ? LOCTEXT("Afloat", "НА ПЛАВУ") : LOCTEXT("Float", "НА ПЛАВУ · ПУШКА МОЛЧИТ");
+			StateCol = Tank->CanShoot() ? FLinearColor(0.2f, 0.6f, 0.7f) : Rust;
+			break;
+		case ERTTankState::Stalled: StateText = LOCTEXT("Stalled", "ЗАГЛОХ В ВОДЕ"); StateCol = Rust; break;
+		case ERTTankState::Grounded: StateText = LOCTEXT("Grounded", "НА МЕЛИ"); StateCol = Hazard; break;
+		default: break;
+		}
+		float Y = Pad + 10 * Ui;
+		const FText Name = Tank->Spec().Name.ToUpper();
+		Text(Name, Pad + 14 * Ui, Y, Bone, 1.1f, false, true);
+		const float NameW = (float)Measure(Name, 1.1f, true).X;
+		Text(StateText, Pad + 24 * Ui + NameW, Y + (L1 - L2) / 2, StateCol, 0.85f, false, false, Pw - NameW - 38 * Ui);
+		Y += L1 + 6 * Ui;
+		const double MaxHp = FMath::Max(1.0, Tank->MaxHp());
+		const double HpK = Tank->Hp / MaxHp;
+		Bar(Pad + 14 * Ui, Y, Pw - 28 * Ui, HpH, HpK, HpK > 0.5 ? Ready : HpK > 0.25 ? Hazard : Rust);
+		Y += HpH + 6 * Ui;
+		Text(FText::Format(LOCTEXT("HudHpSpeed", "Прочность {0}/{1} · {2} км/ч"), FText::AsNumber(FMath::CeilToInt(Tank->Hp)), FText::AsNumber(FMath::RoundToInt(MaxHp)),
+			FText::AsNumber(FMath::RoundToInt(FMath::Abs(Tank->Speed) * 3.6))), Pad + 14 * Ui, Y, Mute, 0.85f, false, false, Pw - 28 * Ui);
+		Y += L2;
+		Text(FText::Format(LOCTEXT("HudWater", "Вода {0} · под машиной {1}"), Meters(Tide->Level(), true), Tank->Depth > 0.05 ? Meters(Tank->Depth, false) : LOCTEXT("Dry", "сухо")),
+			Pad + 14 * Ui, Y, Mute, 0.85f, false, false, Pw - 28 * Ui);
+	}
+
+	// Прилив: фаза, время до следующей, полоса цикла (справа сверху)
+	float RightBottom = Pad;
+	{
+		const float Pw = FMath::Min(300 * Ui, W * 0.27f);
+		const float L1 = LineH(1.f, true), L2 = LineH(0.8f);
+		const float SegH = 8 * Ui;
+		const float Ph = 10 * Ui + L1 + 2 * Ui + L2 + 8 * Ui + SegH + 10 * Ui;
+		const float Px = W - Pad - Pw, Py = Pad;
+		Panel(Px, Py, Pw, Ph);
+		Text(Tide->Phase().Name, Px + 14 * Ui, Py + 10 * Ui, Bone, 1.f, false, true);
+		Text(FText::Format(LOCTEXT("Until", "{0} {1}"), Tide->NextPhase().Until, Clock(Tide->TimeLeft())), Px + 14 * Ui, Py + 12 * Ui + L1, Mute, 0.8f);
+		const float By = Py + 20 * Ui + L1 + L2, Bw = Pw - 28 * Ui;
+		float Bx = Px + 14 * Ui;
+		const FLinearColor Segs[3] = { SegLow, SegHigh, SegStorm };
+		for (int32 I = 0; I < Tide->Phases.Num(); ++I)
+		{
+			const float Sw = Bw * Tide->Phases[I].Duration / Tide->Total();
+			Canvas->K2_DrawTexture(nullptr, FVector2D(Bx, By), FVector2D(Sw, SegH), FVector2D::ZeroVector, FVector2D::UnitVector, Segs[I % 3]);
+			Bx += Sw;
+		}
+		const float Mx = Px + 14 * Ui + Bw * Tide->T / Tide->Total();
+		Canvas->K2_DrawTexture(nullptr, FVector2D(Mx - 1.5f * Ui, By - 4 * Ui), FVector2D(3 * Ui, SegH + 8 * Ui), FVector2D::ZeroVector, FVector2D::UnitVector, Hazard);
+		RightBottom = Py + Ph;
+	}
+
+	// Табло: таймер, счёт, маяки; лента событий под приливом
+	if (Match) DrawScoreboard(Match);
+	DrawFeed(RightBottom + 10 * Ui);
+
+	// Баннер смены фазы, отметка попадания, сообщение
+	if (BannerT > 0)
+	{
+		const FLinearColor A(1, 1, 1, FMath::Clamp((float)BannerT, 0.f, 1.f));
+		Text(BannerTitle, W / 2, H * 0.3f, Hazard * A, 2.4f, true, true);
+		Text(BannerText, W / 2, H * 0.3f + LineH(2.4f, true), Bone * A, 1.f, true, false, W - 2 * Pad);
+	}
+	if (HitT > 0) Text(HitMark, W / 2, H / 2 - 70 * Ui, Hazard, 1.3f, true, true);
+	if (ToastT > 0)
+	{
+		const float Tw = FMath::Min((float)Measure(Toast, 0.9f).X + 40 * Ui, W * 0.6f);
+		const float Th = LineH(0.9f) + 10 * Ui;
+		const float Ty = H * 0.72f;
+		Panel(W / 2 - Tw / 2, Ty, Tw, Th);
+		Text(Toast, W / 2, Ty + 5 * Ui, Bone, 0.9f, true, false, Tw - 20 * Ui);
+	}
+
+	if (Match) DrawRespawn(Match);
+
+	if (Tank->bTouchMode) DrawTouch(Tank);
+	else
+	{
+		const FText Keys = bDebug
+			? LOCTEXT("HudKeysDebug", "W S газ · A D поворот · мышь обзор · ЛКМ огонь · ПКМ / Shift прицел · V из люка · колесо зум · T фаза")
+			: LOCTEXT("HudKeys", "W S газ · A D поворот · мышь обзор · ЛКМ огонь · ПКМ / Shift прицел · V из люка · колесо зум");
+		Text(Keys, W / 2, H - LineH(0.8f) - 10 * Ui, Mute, 0.8f, true, false, W - 2 * Pad);
+	}
+}
+
+// ---------------------------------------------------------------- кадр
+
+void ARTHUD::DrawHUD()
+{
+	Super::DrawHUD();
+	if (!Canvas) return;
+	ARTKrab* Tank = Cast<ARTKrab>(GetOwningPawn());
+	ARTTide* Tide = ARTTide::Get(this);
+	ARTMatch* Match = ARTMatch::Get(this);
+	if (!Tank || !Tide) return;
+	Bind(Tank, Tide, Match);
+
+	// Один масштаб на весь интерфейс: на телефоне 6" текст крупный
+	Ui = FMath::Clamp(Canvas->ClipY / 720.f, 1.f, 2.6f);
+
+	const double Now = GetWorld()->GetRealTimeSeconds();
+	const double Dt = LastTime > 0 ? FMath::Min(Now - LastTime, 0.1) : 0;
+	LastTime = Now;
+	ToastT -= Dt;
+	HitT -= Dt;
+	BannerT -= Dt;
+	for (FFeedLine& Line : Feed) Line.Age += Dt;
+	Feed.RemoveAll([](const FFeedLine& Old) { return Old.Age > 5.0; });
+
+	const ERTMatchState State = Match ? Match->State : ERTMatchState::Playing;
+	if (State != DrawnState)
+	{
+		DrawnState = State;
+		StateAge = 0;
+	}
+	else
+	{
+		StateAge += Dt;
+	}
+	ApplyInputMode(State);
+	ReadMenuInput();
+
+	switch (State)
+	{
+	case ERTMatchState::Shipyard:
+		if (Match) DrawShipyard(Match);
+		break;
+	case ERTMatchState::Finished:
+		if (Match) DrawResult(Match);
+		break;
+	default:
+		DrawMatch(Tank, Tide, Match);
+		break;
+	}
+}
+
+// ---------------------------------------------------------------- игровой режим
+
+ARTGameMode::ARTGameMode()
+{
+	DefaultPawnClass = ARTKrab::StaticClass();
+	HUDClass = ARTHUD::StaticClass();
+	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.bTickEvenWhenPaused = true;
+}
+
+void ARTGameMode::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	if (bShots) ShotsTick();
+}
+
+void ARTGameMode::ShotsTick()
+{
+	ARTKrab* Tank = Cast<ARTKrab>(UGameplayStatics::GetPlayerPawn(this, 0));
+	ARTTide* Tide = ARTTide::Get(this);
+	ARTMatch* Match = ARTMatch::Get(this);
+	if (!Tank || !Tide) return;
+
+	// Верфь → бой (один StartMatch) → сцены боя → экран итога
+	enum class EShotKind : uint8 { Shipyard, Play, Result };
+	struct FShot
+	{
+		const TCHAR* Name;
+		EShotKind Kind;
+		int32 Phase;
+		double X, Z, Heading, LookYaw, LookPitch;
+		ERTView View;
+		bool bFire;
+	};
+	static const FShot Shots[] = {
+		{ TEXT("00_shipyard"), EShotKind::Shipyard, 0, 0, 0, 0, 0, 0, ERTView::Third, false },
+		{ TEXT("01_third_low"), EShotKind::Play, 0, 0, 44, -90, -100, -8, ERTView::Third, false },
+		{ TEXT("02_street"), EShotKind::Play, 0, -22, 8, -90, -95, -4, ERTView::Third, false },
+		{ TEXT("03_fire"), EShotKind::Play, 0, -22, 8, -90, -90, -3, ERTView::Third, true },
+		{ TEXT("04_scope"), EShotKind::Play, 0, -22, 8, -90, -90, -2, ERTView::Scope, false },
+		{ TEXT("05_hatch"), EShotKind::Play, 0, -4, 30, -60, -40, -3, ERTView::First, false },
+		{ TEXT("06_high_tide"), EShotKind::Play, 1, 8, 20, -150, -130, -12, ERTView::Third, false },
+		{ TEXT("07_storm"), EShotKind::Play, 2, -40, 10, 20, 150, -10, ERTView::Third, false },
+		{ TEXT("08_overview"), EShotKind::Play, 0, 30, 70, -110, -120, -25, ERTView::Third, false },
+		{ TEXT("09_result"), EShotKind::Result, 0, 0, 0, 0, 0, 0, ERTView::Third, false },
+	};
+	const int32 Settle = 45; // кадров на сходимость Lumen и теней
+	if (ShotStep >= UE_ARRAY_COUNT(Shots))
+	{
+		if (++ShotFrame > 10) FGenericPlatformMisc::RequestExit(false);
+		return;
+	}
+	const FShot& S = Shots[ShotStep];
+	if (ShotFrame == 0)
+	{
+		switch (S.Kind)
+		{
+		case EShotKind::Shipyard:
+			break; // меню верфи поверх сцены, бой ещё не начат
+		case EShotKind::Play:
+			if (!Match) Tank->Start();
+			else if (Match->State != ERTMatchState::Playing) Match->StartMatch(ERTVehicleType::Crab);
+			Tide->T = Tide->PhaseStart(S.Phase) + 30;
+			Tank->DebugPlace(S.X, S.Z, S.Heading, S.LookYaw, S.LookPitch, S.View);
+			break;
+		case EShotKind::Result:
+			// Время боя почти вышло: на следующем кадре ARTMatch подведёт итог
+			if (Match && Match->State == ERTMatchState::Playing) Match->TimeLeft = 0.01;
+			break;
+		}
+	}
+	if (S.bFire && ShotFrame == Settle - 4) Tank->Fire();
+	if (ShotFrame == Settle)
+	{
+		const FString File = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Shots") / FString(S.Name) + TEXT(".png"));
+		FScreenshotRequest::RequestScreenshot(File, true, false);
+		UE_LOG(LogTemp, Warning, TEXT("RT_SHOT %s"), *File);
+	}
+	if (++ShotFrame > Settle + 2)
+	{
+		ShotFrame = 0;
+		ShotStep++;
+	}
+}
+
+void ARTGameMode::InitGame(const FString& MapName, const FString& Options, FString& ErrorMessage)
+{
+	Super::InitGame(MapName, Options, ErrorMessage);
+	bShots = FParse::Param(FCommandLine::Get(), TEXT("RTShots"));
+	if (GEngine) GEngine->bEnableOnScreenDebugMessages = false;
+	UWorld* World = GetWorld();
+	FActorSpawnParameters P;
+	P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+
+	World->SpawnActor<ARTTide>(P);
+	World->SpawnActor<ARTEffects>(P);
+	// Бой «Прилив»: маяки, боты, счёт. До острова — он спрашивает у боя, где базы и маяки
+	World->SpawnActor<ARTMatch>(P);
+	World->SpawnActor<ARTAudio>(P);
+
+	TArray<FRTClearing> Clear;
+	ARTMatch::Clearings(Clear);
+	ARTIsland* Island = World->SpawnActor<ARTIsland>(P);
+	Island->Build(Clear);
+}
+
+APawn* ARTGameMode::SpawnDefaultPawnFor_Implementation(AController* NewPlayer, AActor* StartSpot)
+{
+	// Старт на южной улице, носом на север; ARTMatch потом ставит машину на базу
+	const FTransform Start(FRotator(0, -90, 0), RT::ToUE(0, RT::GroundHeight(0, 44), 44));
+	return SpawnDefaultPawnAtTransform(NewPlayer, Start);
+}
+
+#undef LOCTEXT_NAMESPACE

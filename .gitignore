@@ -1,0 +1,11 @@
+Art/PolyHaven/
+Art/blender/*.blend*
+Art/Export/Krab/*.glb
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+Content/
+Build/*.apk
+.DS_Store
+.impeccable/

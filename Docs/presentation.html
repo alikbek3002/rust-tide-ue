@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Ржавый прилив — презентация проекта</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Dela+Gothic+One&family=Golos+Text:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Слайды 16:9, каждый — отдельная страница PDF. Палитра: затопленный порт, ржавчина, кость. */
+:root {
+  --sea-deep: #132629;
+  --sea: #1a3235;
+  --hull: #24403f;
+  --bone: #e8dfcf;
+  --mute: #a3b4ae;
+  --rust: #d0662f;
+  --verdigris: #74b8a7;
+  --hazard: #e0b43e;
+  --line: rgba(232, 223, 207, 0.16);
+  --f-display: "Dela Gothic One", "Arial Black", sans-serif;
+  --f-body: "Golos Text", "Helvetica Neue", Arial, sans-serif;
+  --f-mono: "JetBrains Mono", Menlo, monospace;
+}
+@page { size: 1600px 900px; margin: 0; }
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--sea-deep); color: var(--bone); font-family: var(--f-body); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+h1, h2, h3, p { margin: 0; }
+h2 { font-family: var(--f-display); font-weight: 400; font-size: 52px; line-height: 1.05; text-wrap: balance; }
+h3 { font-weight: 700; font-size: 24px; }
+
+.slide {
+  width: 1600px; height: 900px; position: relative; overflow: hidden;
+  padding: 72px 96px; display: flex; flex-direction: column; gap: 36px;
+  page-break-after: always; break-after: page;
+}
+.slide:nth-of-type(even) { background: var(--sea); }
+.head { display: grid; gap: 14px; max-width: 1150px; }
+.eyebrow { font-family: var(--f-mono); font-size: 16px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--verdigris); display: flex; gap: 14px; }
+.eyebrow b { color: var(--rust); font-weight: 600; }
+.lead { color: var(--mute); font-size: 22px; line-height: 1.5; max-width: 62ch; }
+.foot { position: absolute; left: 96px; right: 96px; bottom: 32px; display: flex; justify-content: space-between; font-family: var(--f-mono); font-size: 14px; color: var(--mute); letter-spacing: 0.04em; }
+
+/* ---------- Титул ---------- */
+.title { padding: 0; background: #0f1f21 !important; }
+.title img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 60% 50%; }
+.title::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, rgba(15,31,33,0.96) 0%, rgba(15,31,33,0.85) 42%, rgba(15,31,33,0.15) 75%, rgba(15,31,33,0) 100%); }
+.title .inner { position: relative; z-index: 1; padding: 110px 96px; display: grid; gap: 30px; height: 100%; align-content: center; }
+.title h1 { font-family: var(--f-display); font-weight: 400; font-size: 132px; line-height: 0.92; text-transform: uppercase; }
+.title h1 span { display: block; color: var(--rust); }
+.title .tag { font-size: 28px; line-height: 1.4; max-width: 30ch; }
+.chips { display: flex; flex-wrap: wrap; gap: 10px; }
+.chip { font-family: var(--f-mono); font-size: 15px; padding: 7px 13px; border: 1px solid var(--line); border-radius: 3px; background: rgba(19,38,41,0.6); }
+.author { margin-top: 26px; display: grid; gap: 6px; border-left: 3px solid var(--hazard); padding-left: 18px; }
+.author small { font-family: var(--f-mono); font-size: 14px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--verdigris); }
+.author strong { font-size: 28px; font-weight: 600; }
+.author span { font-size: 20px; color: var(--mute); }
+
+/* ---------- Мир ---------- */
+.world { display: grid; grid-template-columns: 1.3fr 1fr; gap: 72px; }
+.story { display: grid; gap: 22px; align-content: start; }
+.story p { font-size: 22px; line-height: 1.55; color: var(--mute); }
+.story p:first-child { color: var(--bone); font-size: 28px; line-height: 1.45; }
+.facts { display: grid; border-top: 1px solid var(--line); align-content: start; }
+.fact { display: grid; grid-template-columns: 150px 1fr; gap: 20px; padding: 20px 0; border-bottom: 1px solid var(--line); align-items: baseline; }
+.fact dt { font-family: var(--f-display); font-size: 34px; color: var(--hazard); }
+.fact dd { margin: 0; color: var(--mute); font-size: 19px; line-height: 1.45; }
+
+/* ---------- Прилив ---------- */
+.xsec { background: var(--sea-deep); border-radius: 8px; padding: 12px; }
+.xsec svg { width: 100%; height: 220px; display: block; }
+.phases { display: flex; border-radius: 6px; overflow: hidden; }
+.phase { padding: 20px 22px; display: grid; gap: 6px; font-size: 18px; line-height: 1.4; }
+.phase .when { font-family: var(--f-mono); font-size: 15px; opacity: 0.85; }
+.phase .name { font-weight: 700; font-size: 22px; }
+.phase.low { flex: 0 0 30%; background: #3b4a3c; }
+.phase.high { flex: 0 0 40%; background: #23515a; }
+.phase.storm { flex: 0 0 30%; background: #1b3a52; }
+
+/* ---------- Ангар ---------- */
+.hangar { display: grid; border-top: 1px solid var(--line); }
+.unit { display: grid; grid-template-columns: 300px 1fr 330px; gap: 36px; padding: 17px 0; border-bottom: 1px solid var(--line); align-items: center; }
+.unit .cls { font-family: var(--f-mono); font-size: 13px; color: var(--verdigris); letter-spacing: 0.06em; text-transform: uppercase; }
+.unit h3 { font-family: var(--f-display); font-weight: 400; font-size: 32px; line-height: 1.1; }
+.unit p { color: var(--mute); font-size: 18px; line-height: 1.45; }
+.unit p strong { color: var(--bone); font-weight: 600; }
+.stats { display: grid; gap: 7px; font-family: var(--f-mono); font-size: 14px; color: var(--mute); }
+.stat { display: grid; grid-template-columns: 100px 1fr; align-items: center; gap: 12px; }
+.bar { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+.bar i { height: 9px; background: rgba(232,223,207,0.12); border-radius: 1px; }
+.bar i.on { background: var(--rust); }
+
+/* ---------- Режимы ---------- */
+.modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; }
+.mode { background: var(--sea-deep); border-radius: 8px; padding: 32px; display: grid; gap: 16px; align-content: start; }
+.mode .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.mode .fmt { font-family: var(--f-mono); font-size: 15px; color: var(--mute); }
+.mode h3 { font-family: var(--f-display); font-weight: 400; font-size: 36px; }
+.mode p { color: var(--mute); font-size: 19px; line-height: 1.5; }
+.status { font-family: var(--f-mono); font-size: 13px; padding: 4px 10px; border-radius: 3px; text-transform: uppercase; letter-spacing: 0.06em; white-space: nowrap; }
+.st-done { background: #5c6b4a; color: #eef0dc; }
+.st-now { background: var(--hazard); color: #1a1405; font-weight: 600; }
+.st-next { border: 1px solid var(--line); color: var(--mute); }
+.st-mvp { background: var(--rust); color: #1b1009; font-weight: 600; }
+
+/* ---------- Лобби ---------- */
+.lobby { display: grid; grid-template-columns: 1.55fr 1fr; gap: 56px; align-items: start; }
+.phone { aspect-ratio: 19.5 / 9; border-radius: 36px; padding: 14px; background: #0d1a1c; box-shadow: 0 0 0 2px #2f4a49; }
+.screen { width: 100%; height: 100%; border-radius: 24px; overflow: hidden; position: relative; background: linear-gradient(180deg, #2b4746 0%, #1e3537 58%, #183b46 58.2%, #12303a 100%); display: grid; grid-template-columns: 120px 1fr 190px; grid-template-rows: 44px 1fr; font-size: 14px; }
+.res { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: 18px; align-items: center; padding: 10px 20px; background: rgba(13,26,28,0.6); font-family: var(--f-mono); font-size: 13px; }
+.res .lvl { margin-right: auto; color: var(--hazard); }
+.nav { display: grid; align-content: start; gap: 6px; padding: 14px 10px; }
+.nav span { padding: 9px 10px; border-radius: 4px; color: var(--mute); font-weight: 600; }
+.nav span.on { background: var(--rust); color: #1b1009; }
+.stage { position: relative; display: grid; place-items: center; }
+.stage img { width: 100%; height: 100%; object-fit: cover; object-position: 55% 55%; }
+.stage .tname { position: absolute; left: 14px; bottom: 14px; font-family: var(--f-display); font-size: 20px; text-shadow: 0 2px 8px rgba(0,0,0,0.8); }
+.stage .tname small { display: block; font-family: var(--f-mono); font-size: 11px; color: var(--verdigris); }
+.side { display: grid; align-content: end; gap: 8px; padding: 14px; }
+.side .sel { background: rgba(13,26,28,0.7); border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; font-size: 12px; color: var(--mute); }
+.side .sel b { display: block; color: var(--bone); font-size: 14px; }
+.side .go { background: var(--hazard); color: #1a1405; font-family: var(--f-display); font-size: 22px; text-align: center; padding: 12px 6px; border-radius: 5px; }
+.panel { display: grid; gap: 30px; }
+.panel h3.sub { margin: 0 0 12px; font-family: var(--f-mono); font-size: 14px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em; color: var(--verdigris); }
+.skins { display: grid; gap: 9px; }
+.skin { display: grid; grid-template-columns: 46px 1fr auto; gap: 14px; align-items: center; font-size: 18px; }
+.sw { width: 46px; height: 28px; border-radius: 3px; }
+.skin .rar { font-family: var(--f-mono); font-size: 13px; color: var(--mute); }
+.money { font-size: 18px; color: var(--mute); line-height: 1.5; display: grid; gap: 8px; }
+.money strong { color: var(--bone); }
+
+/* ---------- Управление ---------- */
+.controls { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+.ctl { background: var(--sea-deep); border-radius: 8px; padding: 34px; display: grid; gap: 20px; align-content: start; }
+.ctl h3 { font-family: var(--f-display); font-weight: 400; font-size: 32px; }
+.ctl dl { margin: 0; display: grid; gap: 14px; }
+.ctl .k { display: grid; grid-template-columns: 220px 1fr; gap: 16px; align-items: baseline; font-size: 19px; }
+.ctl dd { margin: 0; color: var(--mute); }
+kbd { font-family: var(--f-mono); font-size: 15px; padding: 2px 8px; border: 1px solid var(--line); border-bottom-width: 3px; border-radius: 4px; background: var(--sea); }
+
+/* ---------- Технологии ---------- */
+.tech { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0 64px; border-top: 1px solid var(--line); }
+.tech div { display: grid; grid-template-columns: 210px 1fr; gap: 20px; padding: 19px 0; border-bottom: 1px solid var(--line); }
+.tech dt { font-family: var(--f-mono); font-size: 14px; color: var(--verdigris); letter-spacing: 0.06em; text-transform: uppercase; padding-top: 3px; }
+.tech dd { margin: 0; color: var(--mute); font-size: 18px; line-height: 1.45; }
+.tech dd b { color: var(--bone); font-weight: 600; }
+.why { display: grid; grid-template-columns: auto 1fr; gap: 24px; align-items: center; }
+.stamp { font-family: var(--f-display); color: var(--rust); border: 3px solid var(--rust); padding: 8px 16px; transform: rotate(-3deg); font-size: 26px; white-space: nowrap; }
+
+/* ---------- Сделано ---------- */
+.gallery { display: grid; grid-template-columns: 1.35fr 1fr; grid-template-rows: 1fr 1fr; gap: 18px; flex: 1; min-height: 0; }
+.shot { position: relative; border-radius: 8px; overflow: hidden; background: #0d1a1c; margin: 0; }
+.shot.big { grid-row: 1 / 3; }
+.shot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.shot figcaption { position: absolute; left: 0; right: 0; bottom: 0; padding: 30px 18px 14px; background: linear-gradient(transparent, rgba(8,16,17,0.9)); font-size: 17px; line-height: 1.4; }
+.shot figcaption b { display: block; font-family: var(--f-mono); font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--hazard); font-weight: 600; margin-bottom: 3px; }
+
+/* ---------- План ---------- */
+.road { list-style: none; margin: 0; padding: 0; display: grid; border-top: 1px solid var(--line); }
+.road li { display: grid; grid-template-columns: 70px 1fr 150px; gap: 24px; padding: 15px 0; border-bottom: 1px solid var(--line); align-items: center; }
+.road .n { font-family: var(--f-display); font-size: 34px; line-height: 1; color: var(--mute); }
+.road li.done .n { color: var(--verdigris); -webkit-text-stroke: 0; }
+.road li.now .n { color: var(--hazard); -webkit-text-stroke: 0; }
+.road h3 { font-family: var(--f-display); font-weight: 400; font-size: 24px; margin-bottom: 4px; }
+.road p { color: var(--mute); font-size: 17px; line-height: 1.4; }
+.road .status { justify-self: end; }
+
+/* ---------- Итоги ---------- */
+.end { display: grid; grid-template-columns: 1.2fr 1fr; gap: 72px; flex: 1; }
+.points { display: grid; gap: 18px; align-content: start; }
+.point { display: grid; gap: 4px; padding-left: 18px; border-left: 3px solid var(--rust); }
+.point b { font-size: 22px; }
+.point span { color: var(--mute); font-size: 18px; line-height: 1.45; }
+.risks { display: grid; gap: 16px; align-content: start; }
+.risk { display: grid; gap: 4px; padding-left: 18px; border-left: 3px solid var(--hazard); }
+.risk b { font-size: 20px; }
+.risk span { color: var(--mute); font-size: 17px; line-height: 1.45; }
+</style>
+</head>
+<body>
+
+<!-- 1 Титул -->
+<section class="slide title">
+  <img src="img/krab.jpg" alt="">
+  <div class="inner">
+    <h1>Ржавый <span>прилив</span></h1>
+    <p class="tag">PvP-экшен про танки и корабли в мире, который ушёл под воду. Карта меняется прямо во время боя.</p>
+    <div class="chips">
+      <span class="chip">Unreal Engine 5</span>
+      <span class="chip">C++</span>
+      <span class="chip">Blender</span>
+      <span class="chip">Android · iOS</span>
+      <span class="chip">Матч 5 минут</span>
+    </div>
+    <div class="author">
+      <small>Автор проекта</small>
+      <strong>Муканбетов Аликбек Кубанычевич</strong>
+      <span>Группа SCA-24B</span>
+    </div>
+  </div>
+</section>
+
+<!-- 2 Мир -->
+<section class="slide">
+  <div class="head">
+    <h2>Мир утонул. Броня осталась.</h2>
+  </div>
+  <div class="world">
+    <div class="story">
+      <p>Ледники растаяли за одно поколение, плотины прорвало, и океан зашёл в города. Улицы стали каналами, кварталы — островами, люди живут на крышах.</p>
+      <p>Старую армейскую технику вытаскивают из воды, латают, ставят на понтоны и воюют за то, что теперь дороже всего: топливо, металлолом и пресную воду.</p>
+      <p>Тон игры — ржавый, солёный, немного безумный. Без мрачной жестокости: это аркада про машины, брызги и хитрые манёвры, рейтинг 12+.</p>
+    </div>
+    <dl class="facts">
+      <div class="fact"><dt>+40 м</dt><dd>Насколько поднялся океан. Над водой торчат крыши, мосты и холмы.</dd></div>
+      <div class="fact"><dt>30 лет</dt><dd>прошло после Большой воды. Выросло поколение, которое не видело суши.</dd></div>
+      <div class="fact"><dt>3 фазы</dt><dd>прилива за один матч: отлив, прилив и шторм.</dd></div>
+      <div class="fact"><dt>1 литр</dt><dd>пресной воды стоит дороже снаряда. Это премиум-валюта игры.</dd></div>
+    </dl>
+  </div>
+  <div class="foot"><span>Ржавый прилив · Муканбетов А. К., группа SCA-24B</span><span>02 / 11</span></div>
+</section>
+
+<!-- 3 Прилив -->
+<section class="slide">
+  <div class="head">
+    <h2>Карта дышит: вода поднимается во время боя</h2>
+    <p class="lead">Дорога, по которой танк ехал минуту назад, становится каналом для катеров. Преимущество переходит от одной стороны к другой, и каждый матч разыгрывается по-новому.</p>
+  </div>
+  <div class="xsec">
+    <svg viewBox="0 0 800 250" role="img" aria-label="Разрез карты на трёх уровнях воды">
+      <rect x="0" y="94" width="800" height="156" fill="#1b3a52" opacity="0.55"/>
+      <rect x="0" y="140" width="800" height="110" fill="#23515a" opacity="0.85"/>
+      <rect x="0" y="190" width="800" height="60" fill="#2e6b73"/>
+      <path d="M0,250 L0,70 L110,70 L170,158 L260,164 L290,164 L290,85 L340,85 L340,166 L420,168 L440,216 L560,219 L580,170 L650,162 L700,60 L800,56 L800,250 Z" fill="#3a4537"/>
+      <path d="M0,70 L110,70 L170,158 L260,164 L290,164 L290,85 L340,85 L340,166 L420,168 L440,216 L560,219 L580,170 L650,162 L700,60 L800,56" fill="none" stroke="#7e8c6c" stroke-width="2"/>
+      <g fill="#2a3428"><rect x="300" y="98" width="8" height="10"/><rect x="322" y="98" width="8" height="10"/><rect x="300" y="122" width="8" height="10"/><rect x="322" y="122" width="8" height="10"/></g>
+      <g stroke-width="1.5" stroke-dasharray="6 5" fill="none">
+        <line x1="0" y1="94" x2="800" y2="94" stroke="#8fb9d6"/>
+        <line x1="0" y1="140" x2="800" y2="140" stroke="#74b8a7"/>
+        <line x1="0" y1="190" x2="800" y2="190" stroke="#e0b43e"/>
+      </g>
+      <g font-family="JetBrains Mono, monospace" font-size="12" fill="#e8dfcf">
+        <text x="596" y="86">ШТОРМ · +4,6 м</text>
+        <text x="596" y="132">ПРИЛИВ · +2,4 м</text>
+        <text x="596" y="183">ОТЛИВ · 0 м</text>
+      </g>
+      <g transform="translate(196,142)"><rect x="0" y="8" width="38" height="12" rx="3" fill="#d0662f"/><rect x="9" y="1" width="18" height="9" rx="2" fill="#d0662f"/><rect x="26" y="4" width="20" height="3" fill="#d0662f"/></g>
+      <text x="190" y="136" font-family="JetBrains Mono, monospace" font-size="11" fill="#e8dfcf">танк</text>
+      <g transform="translate(478,174)"><path d="M0,8 L54,8 L46,18 L6,18 Z" fill="#e8dfcf"/><rect x="18" y="0" width="16" height="8" fill="#e8dfcf"/><rect x="30" y="2" width="16" height="3" fill="#e8dfcf"/></g>
+      <text x="482" y="168" font-family="JetBrains Mono, monospace" font-size="11" fill="#e8dfcf">корабль</text>
+    </svg>
+  </div>
+  <div class="phases">
+    <div class="phase low"><span class="when">0:00 – 1:30</span><span class="name">Отлив</span><span>Суша открыта. Танки быстрые и опасные, корабли заперты в канале.</span></div>
+    <div class="phase high"><span class="when">1:30 – 3:30</span><span class="name">Прилив</span><span>Улицы затоплены. Корабли заходят в город, тяжёлые танки уходят на возвышенности.</span></div>
+    <div class="phase storm"><span class="when">3:30 – 5:00</span><span class="name">Шторм</span><span>Над водой только крыши и холмы. Финальная схватка за последние острова.</span></div>
+  </div>
+  <div class="foot"><span>Ржавый прилив · Муканбетов А. К., группа SCA-24B</span><span>03 / 11</span></div>
+</section>
+
+<!-- 4 Техника -->
+<section class="slide">
+  <div class="head">
+    <h2>Пять машин: суша, вода и то, что между ними</h2>
+  </div>
+  <div class="hangar">
+    <article class="unit"><div><span class="cls">Лёгкий танк-амфибия</span><h3>Краб</h3></div><p><strong>Разведка и захват точек.</strong> Едет вброд до 1,5 м, глубже всплывает на понтонах и не может стрелять. Стартовая машина.</p><div class="stats"><div class="stat">Скорость<span class="bar"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i></span></div><div class="stat">Броня<span class="bar"><i class="on"></i><i class="on"></i><i></i><i></i><i></i></span></div></div></article>
+    <article class="unit"><div><span class="cls">Тяжёлый танк</span><h3>Бульдозер</h3></div><p><strong>Хозяин отлива.</strong> Держит почти любой выстрел и сносит укрытия. Глубже 1 м глохнет и становится мишенью.</p><div class="stats"><div class="stat">Скорость<span class="bar"><i class="on"></i><i></i><i></i><i></i><i></i></span></div><div class="stat">Броня<span class="bar"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></span></div></div></article>
+    <article class="unit"><div><span class="cls">Воздушная подушка</span><h3>Скат</h3></div><p><strong>Фланг и добивание.</strong> Единственной машине всё равно, какая сейчас фаза. Самая быстрая и самая хрупкая.</p><div class="stats"><div class="stat">Скорость<span class="bar"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></span></div><div class="stat">Броня<span class="bar"><i class="on"></i><i></i><i></i><i></i><i></i></span></div></div></article>
+    <article class="unit"><div><span class="cls">Торпедный катер</span><h3>Гарпун</h3></div><p><strong>Охотник прилива.</strong> Торпеды идут под водой и бьют в борт. В отлив может сесть на мель.</p><div class="stats"><div class="stat">Скорость<span class="bar"><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i></span></div><div class="stat">Броня<span class="bar"><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i></span></div></div></article>
+    <article class="unit"><div><span class="cls">Плавучая крепость</span><h3>Ковчег</h3></div><p><strong>Артиллерия навесом.</strong> Баржа с пушкой бьёт через дома по отметкам союзников. Медленная, ей нужно прикрытие.</p><div class="stats"><div class="stat">Скорость<span class="bar"><i class="on"></i><i></i><i></i><i></i><i></i></span></div><div class="stat">Броня<span class="bar"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i></span></div></div></article>
+  </div>
+  <div class="foot"><span>Ржавый прилив · Муканбетов А. К., группа SCA-24B</span><span>04 / 11</span></div>
+</section>
+
+<!-- 5 Режимы -->
+<section class="slide">
+  <div class="head">
+    <h2>Три режима, первым делаем один</h2>
+  </div>
+  <div class="modes">
+    <article class="mode"><div class="row"><span class="fmt">5 × 5 · 5 мин</span><span class="status st-mvp">Первый</span></div><h3>Прилив</h3><p>Три маяка на карте. Держишь маяк — капают очки. Один маяк стоит в низине и в прилив уходит под воду: захватить его можно только с корабля.</p></article>
+    <article class="mode"><div class="row"><span class="fmt">5 × 5 · 6 мин</span><span class="status st-next">Позже</span></div><h3>Конвой</h3><p>Одна команда ведёт баржу с пресной водой через затопленный город, другая пытается её потопить. Потом стороны меняются.</p></article>
+    <article class="mode"><div class="row"><span class="fmt">20 игроков · 8 мин</span><span class="status st-next">После релиза</span></div><h3>Последний берег</h3><p>Каждый сам за себя. Вместо сужающейся зоны поднимается вода, пока над ней не останется одна крыша.</p></article>
+  </div>
+  <div class="foot"><span>Ржавый прилив · Муканбетов А. К., группа SCA-24B</span><span>05 / 11</span></div>
+</section>
+
+<!-- 6 Лобби -->
+<section class="slide">
+  <div class="head">
+    <h2>Верфь: выбрать машину, перекрасить, в бой</h2>
+  </div>
+  <div class="lobby">
+    <div class="phone">
+      <div class="screen">
+        <div class="res"><span class="lvl">КАПИТАН · УР. 7</span><span>ЛОМ 2 480</span><span>ВОДА 35</span><span>СЕЗОН 12/40</span></div>
+        <div class="nav"><span class="on">Ангар</span><span>Скины</span><span>Сезон</span><span>Друзья</span><span>Опции</span></div>
+        <div class="stage"><img src="img/krab.jpg" alt=""><div class="tname"><small>ЛЁГКИЙ ТАНК-АМФИБИЯ</small>КРАБ</div></div>
+        <div class="side"><div class="sel">Режим<b>Прилив 5×5</b></div><div class="sel">Карта<b>Старый порт</b></div><div class="go">В БОЙ</div></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div>
+        <h3 class="sub">Скины</h3>
+        <div class="skins">
+          <div class="skin"><span class="sw" style="background:linear-gradient(135deg,#4f5d3a,#6b7a4a 60%,#3d4a2c)"></span>Болотный<span class="rar">базовый</span></div>
+          <div class="skin"><span class="sw" style="background:linear-gradient(135deg,#8a4a26,#b0582a 60%,#5a3a24)"></span>Ржавчина<span class="rar">за уровень</span></div>
+          <div class="skin"><span class="sw" style="background:repeating-linear-gradient(45deg,#e8dfcf 0 7px,#c33a2a 7px 14px)"></span>Береговая охрана<span class="rar">за уровень</span></div>
+          <div class="skin"><span class="sw" style="background:linear-gradient(135deg,#1c2b4a,#4a2a6e 50%,#2ad0c0)"></span>Неоновый квартал<span class="rar">сезонный</span></div>
+          <div class="skin"><span class="sw" style="background:radial-gradient(circle at 30% 40%,#7ad0b0 0 4px,transparent 5px),linear-gradient(135deg,#123a3a,#1f5a52)"></span>Кракен<span class="rar">легендарный</span></div>
+        </div>
+      </div>
+      <div>
+        <h3 class="sub">Валюта</h3>
+        <div class="money">
+          <p><strong>Лом</strong> — за каждый бой. Тратится на улучшения: пушка, мотор, броня, понтоны.</p>
+          <p><strong>Пресная вода</strong> — премиум. Только на скины и сезонный пропуск. Силу машины за деньги купить нельзя.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="foot"><span>Ржавый прилив · Муканбетов А. К., группа SCA-24B</span><span>06 / 11</span></div>
+</section>
+
+<!-- 7 Управление -->
+<section class="slide">
+  <div class="head">
+    <h2>Одна игра, два способа играть</h2>
+    <p class="lead">Основная платформа — телефон. Для разработки и тестов игра с первого дня понимает клавиатуру и мышь.</p>
+  </div>
+  <div class="controls">
+    <div class="ctl">
+      <h3>Телефон</h3>
+      <dl>
+        <div class="k"><dt>Левый стик</dt><dd>Газ, задний ход и поворот корпуса</dd></div>
+        <div class="k"><dt>Правая половина</dt><dd>Обзор: башня поворачивается за взглядом</dd></div>
+        <div class="k"><dt>«Огонь»</dt><dd>Выстрел, круг сведения показывает разброс</dd></div>
+        <div class="k"><dt>«Прицел» · «Вид»</dt><dd>Снайперский режим ×4 / ×8 и вид из люка</dd></div>
+      </dl>
+    </div>
+    <div class="ctl">
+      <h3>Компьютер</h3>
+      <dl>
+        <div class="k"><dt><kbd>W</kbd> <kbd>S</kbd> · <kbd>A</kbd> <kbd>D</kbd></dt><dd>Газ и поворот корпуса</dd></div>
+        <div class="k"><dt>Мышь · ЛКМ</dt><dd>Обзор и выстрел</dd></div>
+        <div class="k"><dt>ПКМ · <kbd>Shift</kbd></dt><dd>Снайперский прицел</dd></div>
+        <div class="k"><dt><kbd>V</kbd> · колесо</dt><dd>Вид из люка, приближение камеры</dd></div>
+      </dl>
+    </div>
+  </div>
+  <div class="foot"><span>Ржавый прилив · Муканбетов А. К., группа SCA-24B</span><span>07 / 11</span></div>
+</section>
+
+<!-- 8 Технологии -->
+<section class="slide">
+  <div class="head">
+    <h2>Как и на чём сделана игра</h2>
+  </div>
+  <dl class="tech">
+    <div><dt>Движок</dt><dd><b>Unreal Engine 5.8</b>, собран из исходников Epic Games. Освещение Lumen, тени Virtual Shadow Maps.</dd></div>
+    <div><dt>Код</dt><dd><b>C++</b>: прилив, езда танка, подвеска, наводка башни, баллистика, мишени, интерфейс.</dd></div>
+    <div><dt>3D-модели</dt><dd><b>Blender 5.2</b>: танк «Краб» построен скриптом на Python, части экспортируются отдельно, чтобы башня и катки двигались.</dd></div>
+    <div><dt>Окружение</dt><dd><b>Poly Haven</b>: 28 моделей, 9 фотоматериалов и HDR-небо. Лицензия CC0, можно в коммерческой игре.</dd></div>
+    <div><dt>Карта</dt><dd><b>Процедурный остров</b>: рельеф, канал и кварталы строятся по формулам. Те же формулы использует вода и физика.</dd></div>
+    <div><dt>Прототип</dt><dd><b>Three.js + TypeScript</b>: браузерная версия для быстрой проверки механики на компьютере и телефоне.</dd></div>
+    <div><dt>Сборка</dt><dd><b>Linux-сервер</b> (32 потока): компиляция движка, импорт контента и сборка APK для Android.</dd></div>
+    <div><dt>Помощник</dt><dd><b>Claude Code</b>: ИИ-ассистент, который пишет и проверяет код по моим задачам.</dd></div>
+  </dl>
+  <div class="why"><span class="stamp">Почему Unreal</span><p class="lead">Реалистичная графика уровня танковых шутеров, сборка и под Android, и под iPhone, а вся логика в C++ — её удобно читать, проверять и развивать.</p></div>
+  <div class="foot"><span>Ржавый прилив · Муканбетов А. К., группа SCA-24B</span><span>08 / 11</span></div>
+</section>
+
+<!-- 9 Что сделано -->
+<section class="slide">
+  <div class="head">
+    <h2>Что уже сделано</h2>
+  </div>
+  <div class="gallery">
+    <figure class="shot big"><img src="img/krab.jpg" alt="Танк Краб"><figcaption><b>Blender · рендер Cycles</b>Танк «Краб»: литая башня, пушка с дульным тормозом, понтоны, по 10 катков на борт, ведущие колёса, фары и трос.</figcaption></figure>
+    <figure class="shot"><img src="img/rt2-third-b.jpg" alt="Вид от третьего лица"><figcaption><b>Прототип · вид от третьего лица</b>Затопленный порт, фотоматериалы, HDR-небо, круг сведения.</figcaption></figure>
+    <figure class="shot"><img src="img/rt2-high.jpg" alt="Прилив"><figcaption><b>Прототип · фаза прилива</b>Улицы под водой, «Краб» всплыл на понтонах, пушка блокирована.</figcaption></figure>
+  </div>
+  <div class="foot"><span>Ржавый прилив · Муканбетов А. К., группа SCA-24B</span><span>09 / 11</span></div>
+</section>
+
+<!-- 10 План -->
+<section class="slide">
+  <div class="head">
+    <h2>От лужи до открытого моря</h2>
+  </div>
+  <ol class="road">
+    <li class="done"><span class="n">1</span><div><h3>Концепция и дизайн</h3><p>Мир, механика прилива, машины, режимы, лобби и монетизация.</p></div><span class="status st-done">Готово</span></li>
+    <li class="done"><span class="n">2</span><div><h3>«Лужа» — браузерный прототип</h3><p>Танк, остров, мишени, цикл прилива, три режима камеры. Механика проверена.</p></div><span class="status st-done">Готово</span></li>
+    <li class="done"><span class="n">3</span><div><h3>Переезд на Unreal Engine</h3><p>Движок собран, модель танка из Blender, 28 моделей окружения, код на C++.</p></div><span class="status st-done">Готово</span></li>
+    <li class="now"><span class="n">4</span><div><h3>Первая сборка для Android</h3><p>APK для теста на телефоне и в эмуляторе, настройка графики под мобильные.</p></div><span class="status st-now">В работе</span></li>
+    <li><span class="n">5</span><div><h3>«Остров» и «Верфь»</h3><p>Боты, режим «Прилив 5×5», ещё три машины, лобби, скины и сохранение прогресса.</p></div><span class="status st-next">Дальше</span></li>
+    <li><span class="n">6</span><div><h3>«Флот» и релиз</h3><p>Игра по сети, режим «Конвой», закрытый тест, публикация в Google Play и App Store.</p></div><span class="status st-next">Дальше</span></li>
+  </ol>
+  <div class="foot"><span>Ржавый прилив · Муканбетов А. К., группа SCA-24B</span><span>10 / 11</span></div>
+</section>
+
+<!-- 11 Итоги -->
+<section class="slide">
+  <div class="head">
+    <h2>Чем проект отличается от других</h2>
+  </div>
+  <div class="end">
+    <div class="points">
+      <div class="point"><b>Карта меняется во время боя</b><span>Прилив перестраивает поле: где была дорога, через минуту канал. Тактика зависит от фазы.</span></div>
+      <div class="point"><b>Суша и вода в одном бою</b><span>Танки, амфибии и катера сильны в разные моменты, поэтому важен смешанный состав команды.</span></div>
+      <div class="point"><b>Честная монетизация</b><span>За деньги только внешний вид и сезонный пропуск, силу машины купить нельзя.</span></div>
+      <div class="point"><b>Своё, а не копия</b><span>Мир, названия и машины придуманы с нуля, ассеты — со свободной лицензией.</span></div>
+    </div>
+    <div class="risks">
+      <div class="risk"><b>Производительность на телефоне</b><span>Реалистичная графика тяжёлая. Решение — отдельные настройки качества для мобильных и проверка на реальных устройствах.</span></div>
+      <div class="risk"><b>Физика воды</b><span>Полная симуляция не нужна: хватает волн по формуле и точек плавучести. Это быстро и выглядит убедительно.</span></div>
+      <div class="risk"><b>Сетевая игра</b><span>Самая сложная часть, поэтому стоит после лобби. Сначала игра с ботами.</span></div>
+    </div>
+  </div>
+  <div class="foot"><span>Ржавый прилив · Муканбетов А. К., группа SCA-24B</span><span>11 / 11</span></div>
+</section>
+
+</body>
+</html>
