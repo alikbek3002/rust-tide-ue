@@ -56,6 +56,7 @@ private:
 		TArray<FTransform> Xf;
 		TArray<float> Custom;
 		int32 Cursor = 0;
+		bool bBillboard = false; // плоские клубы всегда повёрнуты к камере
 	};
 
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UInstancedStaticMeshComponent> SmokeMesh;

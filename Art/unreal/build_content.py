@@ -109,8 +109,6 @@ class Graph:
         if pin == 'Input':
             pin = ''
         ok = mel.connect_material_expressions(e, out, dst, pin)
-        if not ok and pin:
-            ok = mel.connect_material_expressions(e, out, dst, '')
         if not ok:
             raise RuntimeError(f'не подключился {e.get_name()} → {dst.get_name()}.{pin}')
 
@@ -134,7 +132,11 @@ class Graph:
     def step(self, edge, x): return self.op(unreal.MaterialExpressionStep, edge, x, pins=('Y', 'X'))
     def smooth(self, lo, hi, v): return self.op(unreal.MaterialExpressionSmoothStep, lo, hi, v, pins=('Min', 'Max', 'Value'))
     def append(self, a, b): return self.op(unreal.MaterialExpressionAppendVector, a, b)
-    def power(self, a, b): return self.op(unreal.MaterialExpressionPower, a, b, pins=('Base', 'Exponent'))
+    def power(self, a, b):
+        # показатель-число задаём свойством узла: так он точно попадает в степень, а не в основание
+        if isinstance(b, (int, float)):
+            return self.op(unreal.MaterialExpressionPower, a, pins=('Base',), const_exponent=float(b))
+        return self.op(unreal.MaterialExpressionPower, a, b, pins=('Base', 'Exponent'))
 
     def mask(self, a, r=False, g=False, b=False, al=False):
         return self.op(unreal.MaterialExpressionComponentMask, a, pins=('Input',), r=r, g=g, b=b, a=al)
@@ -261,7 +263,7 @@ def build_terrain(T, mpc):
         nrm = n if nrm is None else g.add(nrm, n)
         rough = rr if rough is None else g.add(rough, rr)
     macro = g.mask(g.tex(g.mul(tc, 0.011), T['aerial_grass_rock']['color']), g=True)
-    albedo = g.mul(albedo, g.lerp(0.42, 0.62, macro))
+    albedo = g.mul(albedo, g.lerp(0.3, 0.46, macro))
     wz = g.mask(g.node(unreal.MaterialExpressionWorldPosition), b=True)
     level = g.mpc(mpc, 'WaterLevel')
     wet = g.sub(1.0, g.smooth(g.add(level, 2.0), g.add(g.maxx(g.mpc(mpc, 'WetLine'), level), 30.0), wz))
@@ -270,7 +272,8 @@ def build_terrain(T, mpc):
     albedo = g.lerp(albedo, g.mul(albedo, g.color((0.75, 0.9, 0.85))), under)
     g.out(albedo, unreal.MaterialProperty.MP_BASE_COLOR)
     g.out(g.lerp(nrm, g.color((0, 0, 1)), g.mul(wet, 0.65)), unreal.MaterialProperty.MP_NORMAL)
-    g.out(g.lerp(rough, 0.2, g.mul(wet, 0.9)), unreal.MaterialProperty.MP_ROUGHNESS)
+    g.out(g.lerp(rough, 0.5, g.mul(wet, 0.9)), unreal.MaterialProperty.MP_ROUGHNESS)
+    g.out(0.25, unreal.MaterialProperty.MP_SPECULAR)
     finish(m)
 
 
@@ -386,29 +389,36 @@ def build_water(T, mpc):
     crest = g.mul(g.smooth(0.55, 0.95, g.add(g.div(wave, g.maxx(amp, 0.001)), g.mul(noise, 0.3))), storm)
     foam = g.sat(g.add(shore, crest))
     g.out(g.lerp(body, g.color((0.5, 0.52, 0.5)), g.mul(foam, 0.7)), unreal.MaterialProperty.MP_BASE_COLOR)
-    g.out(g.lerp(g.lerp(0.06, 0.16, storm), 0.8, foam), unreal.MaterialProperty.MP_ROUGHNESS)
-    g.out(0.8, unreal.MaterialProperty.MP_SPECULAR)
+    g.out(g.lerp(g.lerp(0.25, 0.4, storm), 0.8, foam), unreal.MaterialProperty.MP_ROUGHNESS)
+    g.out(0.12, unreal.MaterialProperty.MP_SPECULAR)
+    fres = g.node(unreal.MaterialExpressionFresnel, exponent=4.0, base_reflect_fraction=0.03)
+    g.out(g.mul(g.mul(g.color((0.62, 0.52, 0.42)), fres), g.sub(1.0, foam)), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     g.out(g.maxx(g.lerp(0.6, 0.97, g.smooth(0.0, 1.8, depth)), g.mul(foam, 0.85)), unreal.MaterialProperty.MP_OPACITY)
     finish(m)
 
 
 def build_fx():
-    """Дым (полупрозрачный) и огонь (свечение). Сила и цвет каждой частицы — из Per-Instance Custom Data."""
-    m, g = new_material('M_RT_FX_Smoke', blend_mode=unreal.BlendMode.BLEND_TRANSLUCENT, shading_model=unreal.MaterialShadingModel.MSM_UNLIT, used_with_instanced_static_meshes=True)
+    """Дым (полупрозрачный) и огонь (свечение) для плоских клубов, повёрнутых к камере.
+    Пятно мягкое: плотное в центре квадрата и тает к краям (по UV). Сила и цвет каждой частицы — из Per-Instance Custom Data."""
+    def soft_spot(g, power):
+        tc = g.node(unreal.MaterialExpressionTextureCoordinate, coordinate_index=0)
+        c = g.sub(tc, g.append(0.5, 0.5))
+        d2 = g.op(unreal.MaterialExpressionDotProduct, c, c)       # 0 в центре, 0,25 у середины края
+        return g.power(g.sat(g.sub(1.0, g.mul(d2, 4.0))), power)
+
+    m, g = new_material('M_RT_FX_Smoke', blend_mode=unreal.BlendMode.BLEND_TRANSLUCENT, shading_model=unreal.MaterialShadingModel.MSM_UNLIT,
+                        two_sided=True, used_with_instanced_static_meshes=True)
     alpha = g.node(unreal.MaterialExpressionPerInstanceCustomData, data_index=0)
     col = g.node(unreal.MaterialExpressionPerInstanceCustomData3Vector, data_index=1)
-    fres = g.node(unreal.MaterialExpressionFresnel, exponent=1.2, base_reflect_fraction=0.0)
-    soft = g.power(g.sat(g.sub(1.0, fres)), 3.0)  # клуб плотный в середине и тает к краям
     g.out(col, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
-    g.out(g.sat(g.mul(g.mul(alpha, soft), 0.55)), unreal.MaterialProperty.MP_OPACITY)
+    g.out(g.sat(g.mul(alpha, soft_spot(g, 1.6))), unreal.MaterialProperty.MP_OPACITY)
     finish(m)
 
-    m, g = new_material('M_RT_FX_Fire', blend_mode=unreal.BlendMode.BLEND_ADDITIVE, shading_model=unreal.MaterialShadingModel.MSM_UNLIT, used_with_instanced_static_meshes=True)
+    m, g = new_material('M_RT_FX_Fire', blend_mode=unreal.BlendMode.BLEND_ADDITIVE, shading_model=unreal.MaterialShadingModel.MSM_UNLIT,
+                        two_sided=True, used_with_instanced_static_meshes=True)
     alpha = g.node(unreal.MaterialExpressionPerInstanceCustomData, data_index=0)
     col = g.node(unreal.MaterialExpressionPerInstanceCustomData3Vector, data_index=1)
-    fres = g.node(unreal.MaterialExpressionFresnel, exponent=1.2, base_reflect_fraction=0.0)
-    soft = g.power(g.sat(g.sub(1.0, fres)), 3.0)
-    g.out(g.mul(g.mul(col, alpha), g.mul(soft, 4.0)), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    g.out(g.mul(g.mul(col, alpha), g.mul(soft_spot(g, 2.2), 1.6)), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     finish(m)
 
 

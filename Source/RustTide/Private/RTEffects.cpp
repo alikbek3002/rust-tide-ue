@@ -5,6 +5,8 @@
 #include "Components/PointLightComponent.h"
 #include "Engine/StaticMesh.h"
 #include "EngineUtils.h"
+#include "GameFramework/PlayerController.h"
+#include "Camera/PlayerCameraManager.h"
 
 namespace
 {
@@ -20,7 +22,8 @@ ARTEffects::ARTEffects()
 	PrimaryActorTick.TickGroup = TG_PostPhysics;
 	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 
-	static ConstructorHelpers::FObjectFinder<UStaticMesh> Sphere(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+	// Дым и огонь — плоские квадраты с мягким пятном, повёрнутые к камере (шары давали жёсткие круги на весь экран)
+	static ConstructorHelpers::FObjectFinder<UStaticMesh> Quad(TEXT("/Engine/BasicShapes/Plane.Plane"));
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> Cube(TEXT("/Engine/BasicShapes/Cube.Cube"));
 	static ConstructorHelpers::FObjectFinder<UMaterialInterface> SmokeMat(TEXT("/Game/RustTide/Materials/M_RT_FX_Smoke.M_RT_FX_Smoke"));
 	static ConstructorHelpers::FObjectFinder<UMaterialInterface> FireMat(TEXT("/Game/RustTide/Materials/M_RT_FX_Fire.M_RT_FX_Fire"));
@@ -40,8 +43,8 @@ ARTEffects::ARTEffects()
 		C->SetBoundsScale(1.f);
 		return C;
 	};
-	SmokeMesh = MakeIsm(TEXT("Smoke"), Sphere.Object, SmokeMat.Object, false);
-	FireMesh = MakeIsm(TEXT("Fire"), Sphere.Object, FireMat.Object, false);
+	SmokeMesh = MakeIsm(TEXT("Smoke"), Quad.Object, SmokeMat.Object, false);
+	FireMesh = MakeIsm(TEXT("Fire"), Quad.Object, FireMat.Object, false);
 	DebrisMesh = MakeIsm(TEXT("Debris"), Cube.Object, DebrisMat.Object, true);
 
 	for (int32 I = 0; I < 3; ++I)
@@ -78,8 +81,8 @@ FRTParticle& ARTEffects::Spawn(FPool& Pool)
 {
 	if (!Pool.Mesh)
 	{
-		if (&Pool == &Smoke) InitPool(Smoke, SmokeMesh, 1500);
-		else if (&Pool == &Fire) InitPool(Fire, FireMesh, 700);
+		if (&Pool == &Smoke) { InitPool(Smoke, SmokeMesh, 900); Smoke.bBillboard = true; }
+		else if (&Pool == &Fire) { InitPool(Fire, FireMesh, 500); Fire.bBillboard = true; }
 		else InitPool(Debris, DebrisMesh, 160);
 	}
 	FRTParticle& P = Pool.Items[Pool.Cursor];
@@ -92,6 +95,12 @@ FRTParticle& ARTEffects::Spawn(FPool& Pool)
 void ARTEffects::UpdatePool(FPool& Pool, float Dt)
 {
 	if (!Pool.Mesh) return;
+	FVector CamLoc = FVector::ZeroVector;
+	if (Pool.bBillboard)
+	{
+		const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+		if (PC && PC->PlayerCameraManager) CamLoc = PC->PlayerCameraManager->GetCameraLocation();
+	}
 	for (int32 I = 0; I < Pool.Items.Num(); ++I)
 	{
 		FRTParticle& Q = Pool.Items[I];
@@ -120,7 +129,17 @@ void ARTEffects::UpdatePool(FPool& Pool, float Dt)
 		const double K = FMath::Max(0.0, Q.Life / Q.MaxLife); // 1 → 0
 		const double Age = 1 - K;
 		const double S = Q.Size * (1 + Age * Q.Grow) * (Q.bBounce ? FMath::Min(1.0, Q.Life * 2) : 1.0);
-		Pool.Xf[I] = FTransform(Q.Rot, Q.P, FVector(S));
+		if (Pool.bBillboard)
+		{
+			// Нормаль квадрата (ось Z) смотрит в камеру, вокруг неё клуб медленно крутится
+			const FVector ToCam = (CamLoc - Q.P).GetSafeNormal(1e-4, FVector::UpVector);
+			const FQuat Face = FRotationMatrix::MakeFromZ(ToCam).ToQuat() * FQuat(FVector::UpVector, FMath::DegreesToRadians(Q.Rot.Yaw));
+			Pool.Xf[I] = FTransform(Face, Q.P, FVector(S * 1.7));
+		}
+		else
+		{
+			Pool.Xf[I] = FTransform(Q.Rot, Q.P, FVector(S));
+		}
 		const FLinearColor Col = FMath::Lerp(Q.From, Q.To, (float)Age);
 		C[0] = Q.Alpha * FMath::Min(1.0, Age * 8) * K;
 		C[1] = Col.R;
@@ -188,7 +207,7 @@ void ARTEffects::Explosion(const FVector& At, bool bBig)
 		P.To = FLinearColor(1, 0.3f, 0.05f);
 	}
 	// чёрный дым
-	for (int32 I = 0; I < 26 * K; ++I)
+	for (int32 I = 0; I < 12 * K; ++I)
 	{
 		FRTParticle& P = Spawn(Smoke);
 		const double A = FMath::FRand() * UE_DOUBLE_TWO_PI;
@@ -196,10 +215,10 @@ void ARTEffects::Explosion(const FVector& At, bool bBig)
 		P.P = At + FVector(Rand(-100, 100), Rand(-100, 100), Rand(30, 150));
 		P.V = FVector(FMath::Cos(A) * S, FMath::Sin(A) * S, Rand(150, 400));
 		P.Life = P.MaxLife = Rand(2.5, 5);
-		P.Size = Rand(1.6, 2.8) * K;
-		P.Grow = 2.2;
+		P.Size = Rand(1.3, 2.0) * K;
+		P.Grow = 1.3;
 		P.Drag = 0.8;
-		P.Alpha = 0.9;
+		P.Alpha = 0.5;
 		const float Shade = Rand(0.03, 0.08);
 		P.From = FLinearColor(Shade, Shade * 0.95f, Shade * 0.9f);
 		P.To = FLinearColor(0.2f, 0.19f, 0.18f);
@@ -212,10 +231,10 @@ void ARTEffects::Explosion(const FVector& At, bool bBig)
 		P.P = At + FVector(0, 0, 30);
 		P.V = FVector(FMath::Cos(A) * 700, FMath::Sin(A) * 700, 40);
 		P.Life = P.MaxLife = 1.6;
-		P.Size = 1.8;
-		P.Grow = 1.5;
+		P.Size = 1.2;
+		P.Grow = 1.2;
 		P.Drag = 2.2;
-		P.Alpha = 0.55;
+		P.Alpha = 0.3;
 		P.From = P.To = FLinearColor(0.3f, 0.26f, 0.2f);
 	}
 	// обломки
@@ -237,7 +256,7 @@ void ARTEffects::Explosion(const FVector& At, bool bBig)
 void ARTEffects::Splash(const FVector& At)
 {
 	if (ARTAudio* Audio = ARTAudio::Get(this)) Audio->Play(ERTSound::Splash, At);
-	for (int32 I = 0; I < 40; ++I)
+	for (int32 I = 0; I < 22; ++I)
 	{
 		FRTParticle& P = Spawn(Smoke);
 		const double A = FMath::FRand() * UE_DOUBLE_TWO_PI;
@@ -249,7 +268,7 @@ void ARTEffects::Splash(const FVector& At)
 		P.Grow = 1.4;
 		P.Gravity = 9.8;
 		P.Drag = 0.4;
-		P.Alpha = 0.85;
+		P.Alpha = 0.55;
 		P.From = FLinearColor(0.86f, 0.9f, 0.88f);
 		P.To = FLinearColor(0.7f, 0.75f, 0.74f);
 	}
@@ -263,7 +282,7 @@ void ARTEffects::Splash(const FVector& At)
 		P.Size = 1.4;
 		P.Grow = 1.6;
 		P.Drag = 2;
-		P.Alpha = 0.7;
+		P.Alpha = 0.4;
 		P.From = P.To = FLinearColor(0.85f, 0.88f, 0.86f);
 	}
 	Flash(At, 4000);
@@ -280,22 +299,22 @@ void ARTEffects::Muzzle(const FVector& At, const FVector& Dir, double GroundZ)
 		P.P = At + Dir * S * 0.15;
 		P.V = Dir * S;
 		P.Life = P.MaxLife = Rand(0.06, 0.11);
-		P.Size = Rand(1.2, 2.6);
-		P.From = P.To = FLinearColor(5, 3, 1.4f);
+		P.Size = Rand(0.5, 1.1);
+		P.From = P.To = FLinearColor(3, 1.8f, 0.8f);
 	}
 	// пороховой дым кольцом вокруг дульного тормоза
 	const FVector Side = FVector::CrossProduct(Dir, FVector::UpVector).GetSafeNormal();
-	for (int32 I = 0; I < 18; ++I)
+	for (int32 I = 0; I < 10; ++I)
 	{
 		FRTParticle& P = Spawn(Smoke);
-		const double A = I / 18.0 * UE_DOUBLE_TWO_PI;
+		const double A = I / 10.0 * UE_DOUBLE_TWO_PI;
 		P.P = At;
 		P.V = Side * FMath::Cos(A) * 400 + FVector(0, 0, FMath::Sin(A) * 300 + 50) + Dir * 300;
 		P.Life = P.MaxLife = Rand(1.6, 2.6);
-		P.Size = Rand(0.9, 1.4);
-		P.Grow = 2.5;
+		P.Size = Rand(0.6, 1.0);
+		P.Grow = 1.8;
 		P.Drag = 1.6;
-		P.Alpha = 0.6;
+		P.Alpha = 0.3;
 		P.From = P.To = FLinearColor(0.4f, 0.38f, 0.35f);
 	}
 	// пыль от ударной волны, если ствол низко над землёй
@@ -311,7 +330,7 @@ void ARTEffects::Muzzle(const FVector& At, const FVector& Dir, double GroundZ)
 			P.Size = 1.6;
 			P.Grow = 2;
 			P.Drag = 2;
-			P.Alpha = 0.5;
+			P.Alpha = 0.25;
 			P.From = P.To = FLinearColor(0.32f, 0.28f, 0.21f);
 		}
 	}
@@ -332,10 +351,10 @@ void ARTEffects::Exhaust(const FVector& At, double Power)
 	P.P = At;
 	P.V = FVector(Rand(-30, 30), Rand(-30, 30), 100 + Power * 100);
 	P.Life = P.MaxLife = Rand(0.8, 1.4);
-	P.Size = 0.3;
-	P.Grow = 2.5;
+	P.Size = 0.25;
+	P.Grow = 1.8;
 	P.Drag = 1;
-	P.Alpha = 0.06 + Power * 0.2;
+	P.Alpha = 0.04 + Power * 0.12;
 	P.From = P.To = FLinearColor(0.16f, 0.16f, 0.15f);
 }
 
@@ -345,10 +364,10 @@ void ARTEffects::Dust(const FVector& At, double Power)
 	P.P = At + FVector(Rand(-80, 80), Rand(-80, 80), 30);
 	P.V = FVector(Rand(-80, 80), Rand(-80, 80), Rand(40, 120));
 	P.Life = P.MaxLife = Rand(1.2, 2.2);
-	P.Size = 1.1;
-	P.Grow = 2.2;
+	P.Size = 0.8;
+	P.Grow = 1.6;
 	P.Drag = 1.2;
-	P.Alpha = 0.35 * Power;
+	P.Alpha = 0.2 * Power;
 	P.From = P.To = FLinearColor(0.36f, 0.31f, 0.23f);
 }
 
@@ -362,7 +381,7 @@ void ARTEffects::Wake(const FVector& At)
 	P.Grow = 1.6;
 	P.Gravity = 3;
 	P.Drag = 1;
-	P.Alpha = 0.6;
+	P.Alpha = 0.4;
 	P.From = P.To = FLinearColor(0.85f, 0.88f, 0.86f);
 }
 
@@ -377,14 +396,15 @@ void ARTEffects::Burn(const FVector& At)
 	F.From = FLinearColor(3, 1.4f, 0.4f);
 	F.To = FLinearColor(0.5f, 0.1f, 0.02f);
 
+	if (FMath::FRand() > 0.35) return; // дым реже огня, иначе столб закрывает пол-экрана
 	FRTParticle& S = Spawn(Smoke);
 	S.P = At + FVector(Rand(-50, 50), Rand(-50, 50), 100);
 	S.V = FVector(Rand(-40, 40) + 60, Rand(-40, 40), Rand(250, 400));
 	S.Life = S.MaxLife = Rand(3, 5);
-	S.Size = 1.6;
-	S.Grow = 3;
+	S.Size = 1.2;
+	S.Grow = 1.8;
 	S.Drag = 0.4;
-	S.Alpha = 0.8;
+	S.Alpha = 0.4;
 	S.From = FLinearColor(0.03f, 0.03f, 0.03f);
 	S.To = FLinearColor(0.2f, 0.2f, 0.2f);
 }

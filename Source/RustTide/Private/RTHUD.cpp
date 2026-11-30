@@ -1,4 +1,5 @@
 #include "RTHUD.h"
+#include "RTInput.h"
 #include "RTKrab.h"
 #include "RTIsland.h"
 #include "RTEffects.h"
@@ -168,6 +169,14 @@ void ARTHUD::Circle(const FVector2D& C, float R, const FLinearColor& Col, float 
 	}
 }
 
+/** Клавишу нажали: берём событие из нашего контроллера, чтобы не терять быстрые нажатия. */
+static bool KeyHit(APlayerController* PC, const FKey& Key)
+{
+	if (!PC) return false;
+	if (ARTPlayerController* RTPC = ARTPlayerController::Of(PC)) return RTPC->KeyPressed(Key);
+	return PC->WasInputKeyJustPressed(Key);
+}
+
 void ARTHUD::Disc(const FVector2D& C, float R, const FLinearColor& Col)
 {
 	Canvas->K2_DrawPolygon(nullptr, C, FVector2D(R, R), 32, Col);
@@ -310,16 +319,27 @@ void ARTHUD::ReadMenuInput()
 	bPress = false;
 	APlayerController* PC = GetOwningPlayerController();
 	if (!PC) return;
-	// Палец: срабатывает момент касания, а не удержание
-	double Tx = 0, Ty = 0;
-	bool bDown = false;
-	PC->GetInputTouchState(ETouchIndex::Touch1, Tx, Ty, bDown);
-	if (bDown && !bTouchWasDown)
+	// Касание берём из очереди событий контроллера: опрос раз в кадр пропускал быстрые тапы и клики,
+	// и меню не реагировало. В бою очередь разбирает сама машина (ARTKrab::ReadInput).
+	ARTPlayerController* RTPC = ARTPlayerController::Of(PC);
+	if (RTPC && DrawnState != ERTMatchState::Playing && RTPC->Taps.Num() > 0)
 	{
 		bPress = true;
-		PressAt = FVector2D(Tx, Ty);
+		PressAt = RTPC->Taps[0];
+		RTPC->Taps.Reset();
 	}
-	bTouchWasDown = bDown;
+	if (!RTPC)
+	{
+		double Tx = 0, Ty = 0;
+		bool bDown = false;
+		PC->GetInputTouchState(ETouchIndex::Touch1, Tx, Ty, bDown);
+		if (bDown && !bTouchWasDown)
+		{
+			bPress = true;
+			PressAt = FVector2D(Tx, Ty);
+		}
+		bTouchWasDown = bDown;
+	}
 	// Мышь на ноутбуке (в эмуляторе Android мышь приходит как палец)
 	if (!bPress && PC->WasInputKeyJustPressed(EKeys::LeftMouseButton))
 	{
@@ -504,7 +524,7 @@ void ARTHUD::DrawShipyard(ARTMatch* Match)
 	Hy += LineH(0.8f) + 4 * Ui;
 	Text(LOCTEXT("HudHowPhone", "Телефон: слева — ехать, справа — обзор, кнопки ОГОНЬ · ПРИЦЕЛ · ВИД"), W / 2, Hy, Mute, 0.8f, true, false, MaxW);
 	Hy += LineH(0.8f) + 4 * Ui;
-	Text(LOCTEXT("HudHowKeys", "Клавиатура: W A S D — ехать, мышь — обзор, ЛКМ — огонь, ПКМ — прицел · на верфи 1 2 3 — машина, U — броня, Enter — в бой"), W / 2, Hy, Mute, 0.8f, true, false, MaxW);
+	Text(LOCTEXT("HudHowKeys", "Клавиатура: W A S D — ехать, стрелки — обзор, пробел — огонь, Shift — прицел, V — из люка · на верфи 1 2 3 — машина, U — броня, Enter — в бой"), W / 2, Hy, Mute, 0.8f, true, false, MaxW);
 
 	// Клавиатура для проверки на ноутбуке
 	if (PC && bReady)
@@ -512,14 +532,14 @@ void ARTHUD::DrawShipyard(ARTMatch* Match)
 		const FKey Digits[3] = { EKeys::One, EKeys::Two, EKeys::Three };
 		for (int32 I = 0; I < 3; ++I)
 		{
-			if (PC->WasInputKeyJustPressed(Digits[I]) && Selected != (ERTVehicleType)I)
+			if (KeyHit(PC, Digits[I]) && Selected != (ERTVehicleType)I)
 			{
 				Selected = (ERTVehicleType)I;
 				UiClick();
 			}
 		}
-		if (PC->WasInputKeyJustPressed(EKeys::U)) BuyArmor();
-		if (PC->WasInputKeyJustPressed(EKeys::Enter)) bGo = true;
+		if (KeyHit(PC, EKeys::U)) BuyArmor();
+		if (KeyHit(PC, EKeys::Enter) || KeyHit(PC, EKeys::SpaceBar)) bGo = true;
 	}
 	if (bGo) StartBattle(Match);
 }
@@ -567,7 +587,7 @@ void ARTHUD::DrawResult(ARTMatch* Match)
 	const FBox2D Btn = UiBox(W / 2 - Bw / 2, FMath::Min(Y, H - Bh - Pad), Bw, Bh);
 	bool bGo = MenuButton(Btn, LOCTEXT("HudToShipyard", "В ВЕРФЬ"), LOCTEXT("HudToShipyardSub", "улучшить броню и выбрать машину · Enter"), FLinearColor(0.03f, 0.15f, 0.17f, 0.9f), bReady);
 	APlayerController* PC = GetOwningPlayerController();
-	if (PC && PC->WasInputKeyJustPressed(EKeys::Enter)) bGo = true;
+	if (PC && (KeyHit(PC, EKeys::Enter) || KeyHit(PC, EKeys::SpaceBar))) bGo = true;
 	if (bGo && bReady)
 	{
 		UiClick();
@@ -608,7 +628,7 @@ void ARTHUD::DrawTouch(ARTKrab* Tank)
 	{
 		const FVector2D C = B.GetCenter();
 		const float R = B.GetSize().X / 2;
-		Canvas->K2_DrawTexture(nullptr, B.Min, B.GetSize(), FVector2D::ZeroVector, FVector2D::UnitVector, Col, BLEND_Translucent);
+		Disc(C, R, Col);
 		Circle(C, R, FLinearColor(0.8f, 0.75f, 0.65f, 0.5f), 2.f);
 		Text(S, C.X, C.Y - Lh / 2, Bone, 0.9f, true, false, B.GetSize().X - 8 * Ui);
 	};
@@ -886,12 +906,15 @@ void ARTHUD::DrawMatch(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
 
 	if (Match) DrawRespawn(Match);
 
+	// Частота кадров в углу: её надо записывать для чекпоинтов курса
+	Text(FText::Format(LOCTEXT("HudFps", "{0} к/с"), FText::AsNumber(FMath::RoundToInt(Fps))), 10 * Ui, Canvas->ClipY - LineH(0.75f) - 6 * Ui, Mute, 0.75f);
+
 	if (Tank->bTouchMode) DrawTouch(Tank);
 	else
 	{
 		const FText Keys = bDebug
 			? LOCTEXT("HudKeysDebug", "W S газ · A D поворот · мышь обзор · ЛКМ огонь · ПКМ / Shift прицел · V из люка · колесо зум · T фаза")
-			: LOCTEXT("HudKeys", "W S газ · A D поворот · мышь обзор · ЛКМ огонь · ПКМ / Shift прицел · V из люка · колесо зум");
+			: LOCTEXT("HudKeys", "W S газ · A D поворот · стрелки обзор · пробел огонь · Shift прицел · V из люка");
 		Text(Keys, W / 2, H - LineH(0.8f) - 10 * Ui, Mute, 0.8f, true, false, W - 2 * Pad);
 	}
 }
@@ -909,10 +932,11 @@ void ARTHUD::DrawHUD()
 	Bind(Tank, Tide, Match);
 
 	// Один масштаб на весь интерфейс: на телефоне 6" текст крупный
-	Ui = FMath::Clamp(Canvas->ClipY / 720.f, 1.f, 2.6f);
+	Ui = FMath::Clamp(Canvas->ClipY / 640.f, 1.f, 2.8f);
 
 	const double Now = GetWorld()->GetRealTimeSeconds();
 	const double Dt = LastTime > 0 ? FMath::Min(Now - LastTime, 0.1) : 0;
+	if (Dt > 0) Fps = Fps > 0 ? FMath::Lerp(Fps, 1.0 / Dt, 0.08) : 1.0 / Dt;
 	LastTime = Now;
 	ToastT -= Dt;
 	HitT -= Dt;
@@ -925,6 +949,8 @@ void ARTHUD::DrawHUD()
 	{
 		DrawnState = State;
 		StateAge = 0;
+		// Нажатия с прошлого экрана на новом не срабатывают
+		if (ARTPlayerController* RTPC = ARTPlayerController::Of(GetOwningPlayerController())) RTPC->Flush();
 	}
 	else
 	{
@@ -953,6 +979,7 @@ ARTGameMode::ARTGameMode()
 {
 	DefaultPawnClass = ARTKrab::StaticClass();
 	HUDClass = ARTHUD::StaticClass();
+	PlayerControllerClass = ARTPlayerController::StaticClass();
 	PrimaryActorTick.bCanEverTick = true;
 	PrimaryActorTick.bTickEvenWhenPaused = true;
 }

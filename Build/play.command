@@ -19,19 +19,19 @@ if [ "$NEW" != "$OLD" ]; then
   echo "Ставлю свежую версию игры…"
   "$ADB" install -r -g "$APK" && "$ADB" shell "echo $NEW > /sdcard/rt_apk.md5"
 fi
-"$ADB" shell "mkdir -p $DIR && echo '../../../RustTide/RustTide.uproject' > $DIR/UECommandLine.txt"
+"$ADB" shell "mkdir -p $DIR && echo '../../../RustTide/RustTide.uproject -dpcvars=Android.EnableHardwareKeyboard=1' > $DIR/UECommandLine.txt"
 "$ADB" shell am force-stop $PKG
 "$ADB" shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 > /dev/null 2>&1
 
 cat <<'TXT'
 
-Игра запущена в окне эмулятора.
+Игра запущена в окне эмулятора. Кликни по окну эмулятора, чтобы клавиши шли в игру.
 
-  Клик по экрану — начать
-  W S — газ и задний ход      A D — поворот корпуса
-  Зажать мышь в правой части экрана и вести — обзор и прицел
-  Пробел — огонь      Shift — снайперский прицел      V — вид из люка
-  T — следующая фаза прилива
+  Верфь:  1 2 3 — выбрать машину,  Enter — в бой  (или просто кликай по карточкам и кнопке)
+  Бой:    W S — газ и задний ход      A D — поворот корпуса
+          стрелки — обзор и прицел    пробел — огонь
+          Shift — снайперский прицел  V — вид из люка
+  Мышью тоже можно: зажать в правой части экрана и вести — обзор, кнопки ОГОНЬ / ПРИЦЕЛ / ВИД — на экране.
 
 Чтобы выключить — закрой окно эмулятора. Это окно терминала можно закрыть.
 TXT

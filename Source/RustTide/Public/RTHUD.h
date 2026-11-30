@@ -54,6 +54,7 @@ private:
 	bool bHaveInputMode = false;
 	ERTMatchState InputModeState = ERTMatchState::Shipyard;
 	ERTMatchState DrawnState = ERTMatchState::Shipyard;
+	double Fps = 0;               // сглаженная частота кадров, для замеров на телефоне
 	double StateAge = 0;          // с, сколько показан текущий экран (защита от случайного нажатия)
 	bool bRewardPending = false;  // лом за этот бой ещё не записан
 

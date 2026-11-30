@@ -38,6 +38,8 @@ private:
 	TWeakObjectPtr<ARTKrab> Enemy;  // по кому стреляем
 	bool bEnemyVisible = false;
 	double ThinkT = 0;              // до следующего выбора цели и точки, с
+	/** Враги (команда 1) реагируют медленнее и мажут сильнее союзников. */
+	double EnemyHandicap() const;
 	double ReactionT = 0;           // «реакция»: сколько ещё ждать до выстрела, с
 	FVector AimError = FVector::ZeroVector; // промах в см, меняется после каждого выстрела
 

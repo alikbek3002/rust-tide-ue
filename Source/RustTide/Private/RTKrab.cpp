@@ -1,4 +1,5 @@
 #include "RTKrab.h"
+#include "RTInput.h"
 #include "RTWorld.h"
 #include "RTTide.h"
 #include "RTIsland.h"
@@ -55,6 +56,7 @@ namespace Tank
 namespace Cam
 {
 	constexpr double MinDist = 6, MaxDist = 24;
+	constexpr double KeyYawRate = 1.5, KeyPitchRate = 0.7; // рад/с, обзор стрелками
 	constexpr float Fov = 60, FirstFov = 72;
 	constexpr float ScopeZoom[2] = { 4, 8 };
 	constexpr double MouseSens = 0.0035;
@@ -391,6 +393,10 @@ FVector ARTKrab::AheadUE() const
 void ARTKrab::ApplyDamage(double Amount, ARTKrab* From)
 {
 	if (!bAlive || Amount <= 0) return;
+	// Игрок живучее ботов: иначе трое врагов разбирают его за несколько секунд
+	if (bPlayerControlled) Amount *= 0.4;
+	// Вражеские боты бьют слабее союзных: игрок — новичок, бой должен быть выигрываемым
+	else if (From && From->Team == 1 && !From->bPlayerControlled) Amount *= 0.65;
 	Hp = FMath::Max(0.0, Hp - Amount);
 	if (Hp > 0)
 	{
@@ -528,11 +534,13 @@ void ARTKrab::ReadInput(float Dt)
 	// Вне боя (верфь, итог) ввод молчит: бой запускает меню через ARTMatch::StartMatch → Start()
 	if (!PC || !bStarted) return;
 
-	auto Down = [PC](const FKey& K) { return PC->IsInputKeyDown(K); };
-	auto Pressed = [PC](const FKey& K) { return PC->WasInputKeyJustPressed(K); };
+	// Нажатия берём из событий контроллера (ARTPlayerController): опрос раз в кадр терял быстрые нажатия
+	ARTPlayerController* RTPC = ARTPlayerController::Of(PC);
+	auto Down = [PC, RTPC](const FKey& K) { return PC->IsInputKeyDown(K) || (RTPC && RTPC->KeyDown(K)); };
+	auto Pressed = [PC, RTPC](const FKey& K) { return RTPC ? RTPC->KeyPressed(K) : PC->WasInputKeyJustPressed(K); };
 
-	Control.Throttle = (Down(EKeys::W) || Down(EKeys::Up) ? 1 : 0) - (Down(EKeys::S) || Down(EKeys::Down) ? 1 : 0);
-	Control.Steer = (Down(EKeys::D) || Down(EKeys::Right) ? 1 : 0) - (Down(EKeys::A) || Down(EKeys::Left) ? 1 : 0);
+	Control.Throttle = (Down(EKeys::W) ? 1 : 0) - (Down(EKeys::S) ? 1 : 0);
+	Control.Steer = (Down(EKeys::D) ? 1 : 0) - (Down(EKeys::A) ? 1 : 0);
 
 	double Mx = 0, My = 0;
 	PC->GetInputMouseDelta(Mx, My);
@@ -540,6 +548,11 @@ void ARTKrab::ReadInput(float Dt)
 	const double K = 1.0 / ScopeZoom();
 	LookYaw += Mx * Cam::MouseSens * K;
 	LookPitch = FMath::Clamp(LookPitch + My * Cam::MouseSens * K, Cam::PitchMin, Cam::PitchMax);
+	// Стрелки крутят обзор: так можно играть с клавиатуры ноутбука без мыши
+	const double KeyYaw = (Down(EKeys::Right) ? 1 : 0) - (Down(EKeys::Left) ? 1 : 0);
+	const double KeyPitch = (Down(EKeys::Up) ? 1 : 0) - (Down(EKeys::Down) ? 1 : 0);
+	LookYaw += KeyYaw * Cam::KeyYawRate * K * Dt;
+	LookPitch = FMath::Clamp(LookPitch + KeyPitch * Cam::KeyPitchRate * K * Dt, Cam::PitchMin, Cam::PitchMax);
 
 	if (Pressed(EKeys::RightMouseButton) || Pressed(EKeys::LeftShift)) SetView(View == ERTView::Scope ? ERTView::Third : ERTView::Scope);
 	if (Pressed(EKeys::V)) SetView(View == ERTView::First ? ERTView::Third : ERTView::First);
@@ -563,6 +576,23 @@ void ARTKrab::ReadInput(float Dt)
 	}
 	bool bFire = Down(EKeys::LeftMouseButton) || Down(EKeys::SpaceBar);
 
+	// Короткие касания кнопок: берём из очереди событий, чтобы не терять быстрые тапы
+	int32 TapX = 0, TapY = 0;
+	PC->GetViewportSize(TapX, TapY);
+	const FRTTouchLayout TapLayout = FRTTouchLayout::For(FVector2D(TapX, TapY));
+	if (RTPC)
+	{
+		for (const FVector2D& Tap : RTPC->Taps)
+		{
+			bTouchMode = true;
+			if (TapLayout.Fire.IsInside(Tap)) bFire = true;
+			else if (TapLayout.Scope.IsInside(Tap)) SetView(View == ERTView::Scope ? ERTView::Third : ERTView::Scope);
+			else if (TapLayout.View.IsInside(Tap)) SetView(View == ERTView::First ? ERTView::Third : ERTView::First);
+			else if (bDebug && TapLayout.Skip.IsInside(Tap)) { if (Tide) Tide->Skip(); }
+		}
+		RTPC->Taps.Reset();
+	}
+
 	// Пальцы
 	int32 SizeX = 0, SizeY = 0;
 	PC->GetViewportSize(SizeX, SizeY);
@@ -577,9 +607,7 @@ void ARTKrab::ReadInput(float Dt)
 		{
 			bTouchMode = true;
 			if (Layout.Fire.IsInside(Pt)) FireFinger = F;
-			else if (Layout.Scope.IsInside(Pt)) SetView(View == ERTView::Scope ? ERTView::Third : ERTView::Scope);
-			else if (Layout.View.IsInside(Pt)) SetView(View == ERTView::First ? ERTView::Third : ERTView::First);
-			else if (bDebug && Layout.Skip.IsInside(Pt)) { if (Tide) Tide->Skip(); }
+			else if (Layout.Scope.IsInside(Pt) || Layout.View.IsInside(Pt) || Layout.Skip.IsInside(Pt)) { /* кнопки обработаны выше по событию касания */ }
 			else if (Tx < SizeX * 0.45 && StickFinger < 0) { StickFinger = F; StickOrigin = Pt; }
 			else if (LookFinger < 0) { LookFinger = F; LookLast = Pt; }
 		}
@@ -1104,6 +1132,25 @@ void ARTKrab::Tick(float DeltaSeconds)
 			const FVector LookDir = Camera->GetForwardVector();
 			FVector AimPoint;
 			if (Raycast(CamLoc, LookDir, 900, AimPoint) < 0) AimPoint = CamLoc + LookDir * 900 * RT::M;
+			// Помощь в прицеливании: если враг почти под перекрестием и его видно — целимся в его центр.
+			// На телефоне пальцем точно не попасть, так делают все мобильные шутеры.
+			const double AssistCos = FMath::Cos(FMath::DegreesToRadians(View == ERTView::Scope ? 1.5 : 4.5));
+			double BestCos = AssistCos;
+			const double HitDist = FVector::Dist(CamLoc, AimPoint);
+			for (TActorIterator<ARTKrab> It(GetWorld()); It; ++It)
+			{
+				const ARTKrab* E = *It;
+				if (E == this || !E->bAlive || E->Team == Team) continue;
+				const FVector To = E->CenterUE() - CamLoc;
+				const double D = To.Size();
+				if (D < 1 || D > 220 * RT::M || D > HitDist + E->Spec().Radius * RT::M + 150) continue; // закрыт стеной или землёй
+				const double C = FVector::DotProduct(To / D, LookDir);
+				if (C > BestCos)
+				{
+					BestCos = C;
+					AimPoint = E->CenterUE();
+				}
+			}
 			Control.AimPointUE = AimPoint;
 		}
 		Aim(Dt, Control.AimPointUE);

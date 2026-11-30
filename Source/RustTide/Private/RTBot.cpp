@@ -138,7 +138,7 @@ void ARTBot::ChooseEnemy()
 	Enemy = Best;
 	bEnemyVisible = Best != nullptr;
 	// Заметил новую цель — стреляет не сразу, а через «реакцию»
-	if (Best && Best != Old) ReactionT = 0.8 + FMath::FRand() * 0.8;
+	if (Best && Best != Old) ReactionT = (1.2 + FMath::FRand() * 1.2) * EnemyHandicap();
 }
 
 // ---------------------------------------------------------------- куда ехать
@@ -406,6 +406,11 @@ void ARTBot::AimAndShoot(double Dt)
 
 	// Следующий выстрел — с новым промахом (до 4 % дистанции) и короткой паузой
 	const double Dist = FVector::Dist(E->CenterUE(), Vehicle->CenterUE()) / RT::M;
-	AimError = FMath::VRand() * (FMath::FRand() * Dist * 0.04 * RT::M);
-	ReactionT = FMath::FRand() * 0.8;
+	AimError = FMath::VRand() * (FMath::FRand() * Dist * 0.07 * RT::M * EnemyHandicap());
+	ReactionT = (0.6 + FMath::FRand() * 1.4) * EnemyHandicap();
+}
+
+double ARTBot::EnemyHandicap() const
+{
+	return Vehicle && Vehicle->Team == 1 ? 2.0 : 1.0;
 }
