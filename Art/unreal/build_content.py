@@ -351,9 +351,11 @@ def build_building(T, mpc):
 
 def build_water(T, mpc):
     """Вода: уровень прилива и волны (как RT::Wave), рябь, мутная толща, пена у берега, барашки в шторм."""
+    # Без освещения (Unlit): цвет воды собираем сами из толщи, отражения неба и блика.
+    # На телефоне (Adreno 610) освещённая полупрозрачная вода на весь экран стоила около 11 мс кадра.
     m, g = new_material('M_RT_Water',
                         blend_mode=unreal.BlendMode.BLEND_TRANSLUCENT,
-                        translucency_lighting_mode=unreal.TranslucencyLightingMode.TLM_SURFACE_PER_PIXEL_LIGHTING,
+                        shading_model=unreal.MaterialShadingModel.MSM_UNLIT,
                         two_sided=True, float_precision_mode=unreal.MaterialFloatPrecisionMode.MFPM_FULL)
     wp = g.node(unreal.MaterialExpressionWorldPosition)
     x = g.div(g.mask(wp, r=True), 100.0)
@@ -376,8 +378,8 @@ def build_water(T, mpc):
     n1 = g.tex(p1, wn, normal=True)
     n2 = g.tex(p2, wn, normal=True)
     flat = g.lerp(0.4, 0.85, storm)
-    nrm = g.lerp(g.color((0, 0, 1)), g.add(n1, n2), flat)
-    g.out(nrm, unreal.MaterialProperty.MP_NORMAL)
+    # Вода горизонтальна, поэтому нормаль из карты можно считать мировой (x, y — наклон ряби, z — вверх)
+    nrm = g.op(unreal.MaterialExpressionNormalize, g.lerp(g.color((0, 0, 1)), g.add(n1, n2), flat), pins=('Input',))
 
     # Глубина: в альфе вершины лежит высота дна (0,5 − дно/12)
     vc = g.node(unreal.MaterialExpressionVertexColor)
@@ -388,19 +390,20 @@ def build_water(T, mpc):
     shore = g.mul(g.sub(1.0, g.smooth(0.0, 0.3, depth)), g.smooth(0.4, 0.7, g.add(noise, 0.15)))
     crest = g.mul(g.smooth(0.55, 0.95, g.add(g.div(wave, g.maxx(amp, 0.001)), g.mul(noise, 0.3))), storm)
     foam = g.sat(g.add(shore, crest))
-    g.out(g.lerp(body, g.color((0.5, 0.52, 0.5)), g.mul(foam, 0.7)), unreal.MaterialProperty.MP_BASE_COLOR)
-    g.out(g.lerp(g.lerp(0.25, 0.4, storm), 0.8, foam), unreal.MaterialProperty.MP_ROUGHNESS)
-    g.out(0.12, unreal.MaterialProperty.MP_SPECULAR)
+    # Толща воды и пена, уже «освещённые» (яркость подобрана под солнце и небо сцены)
+    base = g.lerp(g.mul(body, 1.6), g.color((0.72, 0.74, 0.72)), g.mul(foam, 0.7))
     # Отражение неба считаем сами (на телефоне нет отражений в кадре): у горизонта небо светлое, в зените тёмное.
     # Рябь наклоняет отражённый луч, поэтому вода не ровно-серая, а в тёмных и светлых полосах.
-    fres = g.node(unreal.MaterialExpressionFresnel, exponent=5.0, base_reflect_fraction=0.02)
-    refl = g.node(unreal.MaterialExpressionReflectionVectorWS)
+    view = g.node(unreal.MaterialExpressionCameraVectorWS)                       # от точки к камере
+    ndv = g.op(unreal.MaterialExpressionDotProduct, nrm, view)
+    fres = g.add(0.02, g.mul(0.98, g.power(g.sat(g.sub(1.0, g.abs(ndv))), 5.0)))  # формула Шлика
+    refl = g.sub(g.mul(nrm, g.mul(ndv, 2.0)), view)                              # отражённый луч
     up = g.sat(g.mul(g.mask(refl, b=True), 2.2))
     sky = g.lerp(g.color((0.30, 0.27, 0.24)), g.color((0.035, 0.07, 0.12)), up)
     # Солнечная дорожка: блик там, где отражённый луч смотрит на солнце (направление как у света в RTIsland)
     to_sun = g.color((-0.672, -0.672, 0.309))
     glint = g.mul(g.power(g.sat(g.op(unreal.MaterialExpressionDotProduct, refl, to_sun)), 90.0), g.color((2.6, 1.7, 0.9)))
-    g.out(g.mul(g.add(g.mul(sky, fres), glint), g.sub(1.0, foam)), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    g.out(g.add(base, g.mul(g.add(g.mul(sky, fres), glint), g.sub(1.0, foam))), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     g.out(g.maxx(g.lerp(0.6, 0.97, g.smooth(0.0, 1.8, depth)), g.mul(foam, 0.85)), unreal.MaterialProperty.MP_OPACITY)
     finish(m)
 

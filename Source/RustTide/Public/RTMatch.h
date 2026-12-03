@@ -26,6 +26,13 @@ struct FRTBeacon
 	bool bFlooded = false;    // сейчас под водой
 };
 
+/** Ящик с грузом. Три штуки появляются с каждой фазой воды там, где сейчас интереснее всего: кто доехал первым — тому очки. */
+struct FRTCrate
+{
+	double X = 0, Z = 0; // м
+	bool bActive = false;
+};
+
 /**
  * Режим «Прилив»: три маяка, боты, счёт и таймер на 5 минут.
  * Один актёр на уровень. Интерфейс (HUD и меню) только читает его поля и зовёт StartMatch / ReturnToShipyard.
@@ -55,6 +62,12 @@ public:
 	int32 Kills = 0;
 	int32 Deaths = 0;
 	int32 BeaconsCaptured = 0;
+	/** Ящики с грузом этой фазы и сколько из них забрал сам игрок. */
+	TArray<FRTCrate> Crates;
+	int32 CratesTaken = 0;
+	static constexpr int32 CratesPerPhase = 3;
+	static constexpr double CratePoints = 25; // очков команде за ящик
+	static constexpr double KillPoints = 10;  // очков команде за подбитого врага
 	/** Лом за бой: считается в конце (очки, уничтоженные враги, маяки, победа). */
 	int32 ScrapEarned = 0;
 	/** > 0, пока игрок ждёт возрождения, с. */
@@ -92,7 +105,7 @@ protected:
 private:
 	/** Сколько ждать возрождения, с. */
 	static constexpr double RespawnDelay = 6;
-	static constexpr double EnemyRespawnDelay = 8;  // враги возвращаются в бой дольше: фора игроку
+	static constexpr double EnemyRespawnDelay = 7;  // враги возвращаются в бой дольше: фора игроку
 	bool bPlayerParked = false;
 	/** Что сейчас горит на маяке (0 ничей, 1 игрок, 2 враги, 3 мигает при захвате), чтобы не менять материал каждый кадр. */
 	TArray<int32> BeaconLook;
@@ -114,6 +127,12 @@ private:
 	TMap<TWeakObjectPtr<ARTKrab>, double> RespawnTimers;
 
 	void BuildBeacons();
+	UPROPERTY() TArray<TObjectPtr<UStaticMeshComponent>> CrateMeshes; // на ящик: короб и светящийся шест
+	int32 CratePhase = -1; // для какой фазы воды уже разложены ящики
+	void BuildCrates();
+	/** Раскладывает ящики под фазу: отлив — на сухих улицах, прилив и шторм — на воде (дотянутся только плавающие). */
+	void SpawnCrates(int32 Phase);
+	void UpdateCrates(double Dt);
 	void SpawnBots();
 	void ClearBots();
 	void UpdateBeacons(double Dt);

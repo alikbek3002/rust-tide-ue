@@ -1,6 +1,7 @@
 #include "RTMatch.h"
 #include "RTBot.h"
 #include "RTTide.h"
+#include "RTIsland.h"
 #include "RTWorld.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -27,7 +28,7 @@ namespace
 	constexpr double ClearRadiusBase = 14;  // м, вокруг базы не строим
 	constexpr double ClearRadiusBeacon = 12;
 	constexpr double CaptureRate = 1.0 / 6; // доля шкалы в секунду на одну машину
-	constexpr double EnemyCaptureK = 0.85;  // враги захватывают медленнее: фора игроку
+	constexpr double EnemyCaptureK = 1.0;   // враги захватывают медленнее: фора игроку
 	constexpr int32 MaxCounted = 2;         // больше двух машин захват не ускоряют
 	constexpr double DecayRate = 1.0 / 20;  // пустой маяк медленно возвращается к хозяину
 	constexpr double FloodDepth = 1.0;      // глубже — маяк «под водой», берут только с воды
@@ -114,6 +115,7 @@ void ARTMatch::BeginPlay()
 {
 	Super::BeginPlay();
 	BuildBeacons();
+	BuildCrates();
 }
 
 // ---------------------------------------------------------------- маяки: модель
@@ -347,6 +349,8 @@ void ARTMatch::HandleDeath(ARTKrab* Victim, ARTKrab* Killer)
 {
 	if (State != ERTMatchState::Playing || !Victim) return;
 	RespawnTimers.Add(TWeakObjectPtr<ARTKrab>(Victim), Victim->Team == 1 ? EnemyRespawnDelay : RespawnDelay);
+	// Подбитый враг — очки команде: бой важен сам по себе, а не только стояние на маяках
+	if (Killer && Killer->Team != Victim->Team) Score[Killer->Team == 0 ? 0 : 1] += KillPoints;
 	ARTKrab* P = Player();
 	if (Victim == P)
 	{
@@ -369,6 +373,125 @@ void ARTMatch::HandleDeath(ARTKrab* Victim, ARTKrab* Killer)
 	else
 	{
 		OnEvent.Broadcast(FText::Format(LOCTEXT("AllyLost", "Подбит союзник: {0}"), Victim->Spec().Name), false);
+	}
+}
+
+// ---------------------------------------------------------------- груз
+
+void ARTMatch::BuildCrates()
+{
+	UStaticMesh* Cube = MatchShape(TEXT("Cube"));
+	UStaticMesh* Cyl = MatchShape(TEXT("Cylinder"));
+	UMaterialInterface* Box = MatchMat(TEXT("MI_RT_Container_0"));
+	UMaterialInterface* Glow = MatchMat(TEXT("MI_RT_Tracer"));
+	Crates.SetNum(CratesPerPhase);
+	CrateMeshes.Reset();
+	for (int32 I = 0; I < CratesPerPhase; ++I)
+	{
+		for (int32 Part = 0; Part < 2; ++Part)
+		{
+			UStaticMeshComponent* M = NewObject<UStaticMeshComponent>(this);
+			M->SetMobility(EComponentMobility::Movable);
+			M->SetStaticMesh(Part == 0 ? Cube : Cyl);
+			M->SetupAttachment(RootComponent);
+			// Короб 1,8 × 1,8 × 1,3 м и тонкий светящийся шест 7 м: его видно издалека и над водой
+			M->SetWorldScale3D(Part == 0 ? FVector(1.8, 1.8, 1.3) : FVector(0.16, 0.16, 7.0));
+			M->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			M->SetGenerateOverlapEvents(false);
+			M->SetCastShadow(false);
+			if (UMaterialInterface* Mat = Part == 0 ? Box : Glow) M->SetMaterial(0, Mat);
+			M->SetVisibility(false);
+			M->RegisterComponent();
+			CrateMeshes.Add(M);
+		}
+	}
+}
+
+void ARTMatch::SpawnCrates(int32 Phase)
+{
+	CratePhase = Phase;
+	const ARTIsland* Island = nullptr;
+	TActorIterator<ARTIsland> IslandIt(GetWorld());
+	if (IslandIt) Island = *IslandIt;
+
+	// Отлив: сухие улицы. Прилив: затопленные улицы и канал. Шторм: любая глубокая вода между крышами
+	const double MaxGround = Phase == 0 ? 1.6 : Phase == 1 ? 1.2 : 2.6;
+	const double MinGround = Phase == 0 ? 0.3 : -10.0;
+	int32 Placed = 0;
+	for (FRTCrate& Cr : Crates) Cr.bActive = false;
+	for (int32 Try = 0; Try < 400 && Placed < Crates.Num(); ++Try)
+	{
+		const double X = FMath::FRandRange(-75.0, 45.0);
+		const double Z = FMath::FRandRange(-70.0, 70.0);
+		const double G = RT::GroundHeight(X, Z);
+		if (G > MaxGround || G < MinGround) continue;
+		// Не у баз (иначе ящик достаётся даром) и не кучей
+		bool bOk = true;
+		for (int32 T = 0; T < 2 && bOk; ++T) bOk = FMath::Square(X - BaseX(T)) + FMath::Square(Z - BaseZ(T)) > 30.0 * 30.0;
+		for (int32 I = 0; I < Placed && bOk; ++I) bOk = FMath::Square(X - Crates[I].X) + FMath::Square(Z - Crates[I].Z) > 28.0 * 28.0;
+		// Не внутри дома и не вплотную к стене
+		if (bOk && Island)
+		{
+			static const double Off[5][2] = { { 0, 0 }, { 4, 0 }, { -4, 0 }, { 0, 4 }, { 0, -4 } };
+			for (int32 K = 0; K < 5 && bOk; ++K) bOk = !RT::InsideCollider(X + Off[K][0], G + 0.5, Z + Off[K][1], Island->Colliders);
+		}
+		if (!bOk) continue;
+		Crates[Placed].X = X;
+		Crates[Placed].Z = Z;
+		Crates[Placed].bActive = true;
+		++Placed;
+	}
+	if (Placed > 0)
+	{
+		const FText Where = Phase == 0 ? LOCTEXT("CratesEbb", "Груз на сухих улицах: {0} ящика")
+			: Phase == 1 ? LOCTEXT("CratesTide", "Груз всплыл на затопленных улицах: {0} ящика")
+			: LOCTEXT("CratesStorm", "Шторм разнёс груз по воде: {0} ящика");
+		OnEvent.Broadcast(FText::Format(Where, FText::AsNumber(Placed)), true);
+	}
+}
+
+void ARTMatch::UpdateCrates(double Dt)
+{
+	ARTTide* Tide = ARTTide::Get(this);
+	if (!Tide) return;
+	if (Tide->PhaseIndex() != CratePhase) SpawnCrates(Tide->PhaseIndex());
+
+	ARTKrab* P = Player();
+	const double Spin = GetWorld()->GetTimeSeconds();
+	for (int32 I = 0; I < Crates.Num(); ++I)
+	{
+		FRTCrate& Cr = Crates[I];
+		// Кто подъехал вплотную — забрал
+		if (Cr.bActive)
+		{
+			for (ARTKrab* V : AllVehicles)
+			{
+				if (!V || !V->bAlive) continue;
+				const FVector Pos = V->PosRT();
+				if (FMath::Square(Pos.X - Cr.X) + FMath::Square(Pos.Z - Cr.Z) > 5.0 * 5.0) continue;
+				Cr.bActive = false;
+				const int32 T = V->Team == 0 ? 0 : 1;
+				Score[T] += CratePoints;
+				if (V == P)
+				{
+					CratesTaken++;
+					OnEvent.Broadcast(LOCTEXT("CrateMine", "Груз наш: +25 очков команде"), true);
+				}
+				else OnEvent.Broadcast(T == 0 ? LOCTEXT("CrateOurs", "Союзники забрали груз") : LOCTEXT("CrateTheirs", "Враги забрали груз"), T == 0);
+				break;
+			}
+		}
+
+		// Ящик стоит на земле или качается на воде
+		const double Y = FMath::Max(RT::GroundHeight(Cr.X, Cr.Z), Tide->WaterY(Cr.X, Cr.Z)) + 0.55 + 0.12 * FMath::Sin(Spin * 1.7 + I);
+		for (int32 Part = 0; Part < 2; ++Part)
+		{
+			UStaticMeshComponent* M = CrateMeshes.IsValidIndex(I * 2 + Part) ? CrateMeshes[I * 2 + Part].Get() : nullptr;
+			if (!M) continue;
+			if (M->IsVisible() != Cr.bActive) M->SetVisibility(Cr.bActive);
+			if (!Cr.bActive) continue;
+			M->SetWorldLocationAndRotation(RT::ToUE(Cr.X, Y + (Part == 0 ? 0.0 : 4.0), Cr.Z), FRotator(0, Part == 0 ? Spin * 25.0 : 0.0, 0));
+		}
 	}
 }
 
@@ -433,10 +556,16 @@ void ARTMatch::UpdateRespawns(double Dt)
 
 void ARTMatch::ResetMatch()
 {
+	for (UStaticMeshComponent* M : CrateMeshes)
+	{
+		if (M) M->SetVisibility(false);
+	}
 	TimeLeft = MatchLength;
 	Score[0] = Score[1] = 0;
 	Winner = -1;
-	Kills = Deaths = BeaconsCaptured = ScrapEarned = 0;
+	Kills = Deaths = BeaconsCaptured = ScrapEarned = CratesTaken = 0;
+	CratePhase = -1;
+	for (FRTCrate& Cr : Crates) Cr.bActive = false;
 	PlayerRespawnIn = 0;
 	RespawnTimers.Empty();
 	Slots.Empty();
@@ -495,14 +624,14 @@ void ARTMatch::StartMatch(ERTVehicleType InPlayerType)
 	State = ERTMatchState::Playing;
 	if (P) P->Start();
 	OnStateChanged.Broadcast(State);
-	OnEvent.Broadcast(LOCTEXT("MatchGo", "В бой! Захватывай маяки"), true);
+	OnEvent.Broadcast(LOCTEXT("MatchGo2", "В бой! Маяки, груз и подбитые враги дают очки"), true);
 }
 
 void ARTMatch::Finish()
 {
 	TimeLeft = FMath::Max(0.0, TimeLeft);
 	Winner = Score[0] > Score[1] ? 0 : Score[1] > Score[0] ? 1 : -1;
-	ScrapEarned = FMath::RoundToInt(Score[0] * 0.5) + Kills * 25 + BeaconsCaptured * 15 + (Winner == 0 ? 100 : 20);
+	ScrapEarned = FMath::RoundToInt(Score[0] * 0.3) + Kills * 25 + BeaconsCaptured * 15 + CratesTaken * 30 + (Winner == 0 ? 100 : 20);
 	PlayerRespawnIn = 0;
 	RespawnTimers.Empty();
 	State = ERTMatchState::Finished;
@@ -558,6 +687,7 @@ void ARTMatch::Tick(float DeltaSeconds)
 		UpdateBeacons(Dt);
 		UpdateRespawns(Dt);
 		UpdateTows(Dt);
+		UpdateCrates(Dt);
 		if (TimeLeft <= 0 || Score[0] >= ScoreToWin || Score[1] >= ScoreToWin) Finish();
 	}
 	UpdateBeaconVisuals(Dt);

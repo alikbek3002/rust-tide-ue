@@ -412,5 +412,5 @@ void ARTBot::AimAndShoot(double Dt)
 
 double ARTBot::EnemyHandicap() const
 {
-	return Vehicle && Vehicle->Team == 1 ? 1.5 : 1.0;
+	return Vehicle && Vehicle->Team == 1 ? 1.2 : 1.0;
 }

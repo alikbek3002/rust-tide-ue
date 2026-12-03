@@ -519,7 +519,7 @@ void ARTHUD::DrawShipyard(ARTMatch* Match)
 	// Как играть
 	float Hy = FMath::Max(BtnY + BtnH + 16 * Ui, H - Pad - 3 * LineH(0.8f) - 8 * Ui);
 	const float MaxW = W - 2 * Pad;
-	Text(FText::Format(LOCTEXT("HudGoal", "Цель: захватывай маяки и держи их — каждый маяк приносит очки. Бой {0} минут или до {1} очков."),
+	Text(FText::Format(LOCTEXT("HudGoal2", "Цель: набрать больше очков за {0} минут. Очки дают маяки (1 в секунду), ящики с грузом (+25) и подбитые враги (+10). Вода меняет карту: следи, где будет сухо."),
 		FText::AsNumber(FMath::RoundToInt(ARTMatch::MatchLength / 60)), FText::AsNumber(FMath::RoundToInt(ARTMatch::ScoreToWin))), W / 2, Hy, Bone, 0.8f, true, false, MaxW);
 	Hy += LineH(0.8f) + 4 * Ui;
 	Text(LOCTEXT("HudHowPhone", "Телефон: слева — ехать, справа — обзор, кнопки ОГОНЬ · ПРИЦЕЛ · ВИД"), W / 2, Hy, Mute, 0.8f, true, false, MaxW);
@@ -565,10 +565,11 @@ void ARTHUD::DrawResult(ARTMatch* Match)
 	Text(FText::Format(LOCTEXT("HudFinalScore", "МЫ {0} : {1} ОНИ"), FText::AsNumber(FMath::FloorToInt(Match->Score[0])), FText::AsNumber(FMath::FloorToInt(Match->Score[1]))),
 		W / 2, Y, Bone, 1.5f, true, true);
 	Y += LineH(1.5f, true) + 16 * Ui;
-	const FText Lines[3] = {
+	const FText Lines[4] = {
 		FText::Format(LOCTEXT("HudKills", "Уничтожено врагов: {0}"), FText::AsNumber(Match->Kills)),
 		FText::Format(LOCTEXT("HudDeaths", "Потеряно машин: {0}"), FText::AsNumber(Match->Deaths)),
 		FText::Format(LOCTEXT("HudCaptured", "Захвачено маяков: {0}"), FText::AsNumber(Match->BeaconsCaptured)),
+		FText::Format(LOCTEXT("HudCrates", "Забрано груза: {0}"), FText::AsNumber(Match->CratesTaken)),
 	};
 	for (const FText& L : Lines)
 	{
@@ -745,6 +746,21 @@ void ARTHUD::DrawMarkers(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
 		Text(UiLetter(B.Name), P.X, P.Y - LetterH / 2, Col, 0.8f, true, true);
 		const int32 Dm = FMath::RoundToInt(FVector::Dist2D(Spot, Me) / RT::M);
 		Text(FText::Format(LOCTEXT("HudDist", "{0} м"), FText::AsNumber(Dm)), P.X, P.Y + R + 2 * Ui, Bone, 0.75f, true);
+	}
+
+	// Ящики с грузом: жёлтый ромб и расстояние
+	for (const FRTCrate& Cr : Match->Crates)
+	{
+		if (!Cr.bActive) continue;
+		const double Base = FMath::Max(RT::GroundHeight(Cr.X, Cr.Z), Tide->Level());
+		const FVector Spot = RT::ToUE(Cr.X, Base + 5, Cr.Z);
+		FVector2D P = FVector2D::ZeroVector;
+		const bool bOnScreen = ScreenPoint(Spot, P, 44 * Ui);
+		const float R = (bOnScreen ? 11.f : 9.f) * Ui;
+		const FVector2D Pts[5] = { P + FVector2D(0, -R), P + FVector2D(R, 0), P + FVector2D(0, R), P + FVector2D(-R, 0), P + FVector2D(0, -R) };
+		for (int32 K = 0; K < 4; ++K) DrawLine(Pts[K].X, Pts[K].Y, Pts[K + 1].X, Pts[K + 1].Y, Hazard, 3.f * Ui);
+		const int32 Dm = FMath::RoundToInt(FVector::Dist2D(Spot, Me) / RT::M);
+		Text(FText::Format(LOCTEXT("HudCrateDist", "груз {0} м"), FText::AsNumber(Dm)), P.X, P.Y + R + 2 * Ui, Hazard, 0.75f, true);
 	}
 }
 
