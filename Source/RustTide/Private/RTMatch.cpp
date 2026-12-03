@@ -27,7 +27,7 @@ namespace
 	constexpr double ClearRadiusBase = 14;  // м, вокруг базы не строим
 	constexpr double ClearRadiusBeacon = 12;
 	constexpr double CaptureRate = 1.0 / 6; // доля шкалы в секунду на одну машину
-	constexpr double EnemyCaptureK = 0.7;   // враги захватывают медленнее: фора игроку
+	constexpr double EnemyCaptureK = 0.85;  // враги захватывают медленнее: фора игроку
 	constexpr int32 MaxCounted = 2;         // больше двух машин захват не ускоряют
 	constexpr double DecayRate = 1.0 / 20;  // пустой маяк медленно возвращается к хозяину
 	constexpr double FloodDepth = 1.0;      // глубже — маяк «под водой», берут только с воды

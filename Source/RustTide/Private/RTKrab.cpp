@@ -396,7 +396,7 @@ void ARTKrab::ApplyDamage(double Amount, ARTKrab* From)
 	// Игрок живучее ботов: иначе трое врагов разбирают его за несколько секунд
 	if (bPlayerControlled) Amount *= 0.4;
 	// Вражеские боты бьют слабее союзных: игрок — новичок, бой должен быть выигрываемым
-	else if (From && From->Team == 1 && !From->bPlayerControlled) Amount *= 0.65;
+	else if (From && From->Team == 1 && !From->bPlayerControlled) Amount *= 0.8;
 	Hp = FMath::Max(0.0, Hp - Amount);
 	if (Hp > 0)
 	{

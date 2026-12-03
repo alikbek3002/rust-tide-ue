@@ -47,7 +47,7 @@ public:
 	// ---- Состояние (читает интерфейс)
 	ERTMatchState State = ERTMatchState::Shipyard;
 	static constexpr double MatchLength = 300;  // с
-	static constexpr double ScoreToWin = 300;   // очков; иначе побеждает тот, у кого больше к концу таймера
+	static constexpr double ScoreToWin = 500;   // очков: досрочная победа только при полном перевесе; обычно решает таймер
 	double TimeLeft = MatchLength;
 	double Score[2] = { 0, 0 };
 	int32 Winner = -1;                          // после боя: 0 игрок, 1 враги, −1 ничья
@@ -92,7 +92,7 @@ protected:
 private:
 	/** Сколько ждать возрождения, с. */
 	static constexpr double RespawnDelay = 6;
-	static constexpr double EnemyRespawnDelay = 10; // враги возвращаются в бой дольше: фора игроку
+	static constexpr double EnemyRespawnDelay = 8;  // враги возвращаются в бой дольше: фора игроку
 	bool bPlayerParked = false;
 	/** Что сейчас горит на маяке (0 ничей, 1 игрок, 2 враги, 3 мигает при захвате), чтобы не менять материал каждый кадр. */
 	TArray<int32> BeaconLook;
