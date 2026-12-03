@@ -26,6 +26,22 @@ struct FRTBeacon
 	bool bFlooded = false;    // сейчас под водой
 };
 
+/** Состояние боя для подключившихся телефонов: сервер считает бой и несколько раз в секунду присылает этот снимок. */
+USTRUCT()
+struct FRTMatchNet
+{
+	GENERATED_BODY()
+	UPROPERTY() uint8 State = 0;
+	UPROPERTY() float TimeLeft = 0;
+	UPROPERTY() float Score0 = 0;
+	UPROPERTY() float Score1 = 0;
+	UPROPERTY() int8 Winner = -1;
+	UPROPERTY() TArray<int8> BeaconOwner;
+	UPROPERTY() TArray<float> BeaconCapture;
+	UPROPERTY() TArray<FVector2D> CratePos;
+	UPROPERTY() uint8 CrateMask = 0;
+};
+
 /** Ящик с грузом. Три штуки появляются с каждой фазой воды там, где сейчас интереснее всего: кто доехал первым — тому очки. */
 struct FRTCrate
 {
@@ -45,6 +61,17 @@ class RUSTTIDE_API ARTMatch : public AActor
 public:
 	ARTMatch();
 	virtual void Tick(float DeltaSeconds) override;
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	// ---- Сеть
+	UPROPERTY(ReplicatedUsing = OnRep_Net) FRTMatchNet Net;
+	UFUNCTION() void OnRep_Net();
+	/** Строка в ленту событий на всех устройствах: каждой команде свой текст. Skip1 и Skip2 её не видят (им ушло личное сообщение). */
+	UFUNCTION(NetMulticast, Reliable) void MulticastSay(const FString& ForTeam0, bool bGood0, const FString& ForTeam1, bool bGood1, ARTKrab* Skip1, ARTKrab* Skip2);
+	/** В бою люди есть в обеих командах: тогда форы у ботов нет. */
+	bool bVersus = false;
+	/** Сколько людей сейчас в игре (для меню). */
+	int32 HumanCount() const;
 
 	static ARTMatch* Get(const UObject* WorldContext);
 
@@ -54,7 +81,7 @@ public:
 	// ---- Состояние (читает интерфейс)
 	ERTMatchState State = ERTMatchState::Shipyard;
 	static constexpr double MatchLength = 300;  // с
-	static constexpr double ScoreToWin = 500;   // очков: досрочная победа только при полном перевесе; обычно решает таймер
+	static constexpr double ScoreToWin = 700;   // очков: досрочная победа только при полном перевесе; обычно решает таймер
 	double TimeLeft = MatchLength;
 	double Score[2] = { 0, 0 };
 	int32 Winner = -1;                          // после боя: 0 игрок, 1 враги, −1 ничья
@@ -67,7 +94,7 @@ public:
 	int32 CratesTaken = 0;
 	static constexpr int32 CratesPerPhase = 3;
 	static constexpr double CratePoints = 25; // очков команде за ящик
-	static constexpr double KillPoints = 10;  // очков команде за подбитого врага
+	static constexpr double KillPoints = 5;   // очков команде за подбитого врага (боты подбивают друг друга часто: при 10 бой кончался за 3 минуты)
 	/** Лом за бой: считается в конце (очки, уничтоженные враги, маяки, победа). */
 	int32 ScrapEarned = 0;
 	/** > 0, пока игрок ждёт возрождения, с. */
@@ -106,7 +133,25 @@ private:
 	/** Сколько ждать возрождения, с. */
 	static constexpr double RespawnDelay = 6;
 	static constexpr double EnemyRespawnDelay = 7;  // враги возвращаются в бой дольше: фора игроку
-	bool bPlayerParked = false;
+	/** Сервер без экрана (-RTAutoStart): сам начинает бой, когда кто-то подключился, и сам возвращает на верфь. */
+	bool bAutoStart = false;
+	double AutoT = 0;
+	/** Занятые места на базе: [команда][0 танки, 1 катера]. */
+	int32 SlotCount[2][2] = { { 0, 0 }, { 0, 0 } };
+	int32 TakeSlot(ERTVehicleType InType, int32 InTeam);
+	void Humans(TArray<ARTKrab*>& Out) const;
+	/** Новые игроки (свой и подключившиеся): команда и место. */
+	void AdoptHumans();
+	void Park(ARTKrab* V);
+	void EnterBattle(ARTKrab* V);
+	void Say(const FText& ForTeam0, bool bGood0, const FText& ForTeam1, bool bGood1, ARTKrab* Skip1 = nullptr, ARTKrab* Skip2 = nullptr);
+	void SayAll(const FText& Message, bool bGood) { Say(Message, bGood, Message, bGood); }
+	void SayTo(ARTKrab* V, const FText& Message, bool bGood);
+	void PushNet();
+	void PullNet();
+	/** Личные цифры игрока этого устройства (счёт, лом) — из его машины. */
+	void UpdateLocalView();
+	void UpdateCrateVisuals();
 	/** Что сейчас горит на маяке (0 ничей, 1 игрок, 2 враги, 3 мигает при захвате), чтобы не менять материал каждый кадр. */
 	TArray<int32> BeaconLook;
 	double BlinkT = 0;
@@ -114,7 +159,6 @@ private:
 	UPROPERTY() TArray<TObjectPtr<UMaterialInterface>> LookMats;
 
 	void ResetMatch();
-	void ParkPlayer();
 	void UpdateBeaconVisuals(double Dt);
 	ARTKrab* SpawnVehicle(ERTVehicleType InType, int32 InTeam, int32 Slot);
 	/** Где возродиться этой машине: (x, z, курс в градусах). Slot разводит машины одной команды. */

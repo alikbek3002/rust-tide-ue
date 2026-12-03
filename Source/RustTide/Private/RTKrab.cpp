@@ -20,6 +20,9 @@
 #include "EngineUtils.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Net/UnrealNetwork.h"
+#include "Engine/Engine.h"
+#include "RTMatch.h"
 
 #define LOCTEXT_NAMESPACE "RustTide"
 
@@ -251,6 +254,11 @@ ARTKrab::ARTKrab()
 	PrimaryActorTick.TickGroup = TG_PrePhysics;
 	// Игрока сажает в машину ARTGameMode. Автозахват выключен: иначе каждый заспавненный бот отбирал бы управление
 	AutoPossessPlayer = EAutoReceiveInput::Disabled;
+	// Сеть: машину видят все и всегда (карта маленькая). Положение рассылаем своим снимком (Move), а не стандартным движением актёра
+	bReplicates = true;
+	bAlwaysRelevant = true;
+	SetReplicatingMovement(false);
+	SetNetUpdateFrequency(20.f);
 
 	auto Point = [this](const TCHAR* Name, USceneComponent* Parent)
 	{
@@ -328,7 +336,10 @@ void ARTKrab::UnPossessed()
 
 void ARTKrab::UpdateControlMode()
 {
-	bPlayerControlled = Cast<APlayerController>(GetController()) != nullptr;
+	const APlayerController* PC = Cast<APlayerController>(GetController());
+	// По сети на сервере есть контроллеры всех игроков, но ввод и камера — только у того, кто сидит за этим устройством
+	bPlayerControlled = PC && PC->IsLocalController();
+	if (HasAuthority()) bHuman = PC != nullptr;
 	// Камера работает только у игрока, у ботов она лишняя
 	if (Camera) Camera->SetActive(bPlayerControlled);
 	if (!bPlayerControlled)
@@ -349,8 +360,14 @@ void ARTKrab::InitVehicle(ERTVehicleType InType, int32 InTeam)
 {
 	Type = InType;
 	Team = InTeam;
-	Hp = MaxHp();
-	bAlive = true;
+	if (HasAuthority())
+	{
+		// Здоровье и «жива ли» решает сервер; копии на других устройствах получают их по сети
+		NetType = (uint8)InType;
+		NetTeam = (uint8)InTeam;
+		Hp = MaxHp();
+		bAlive = true;
+	}
 	BurnT = 0;
 	Speed = YawRate = Accel = 0;
 	TurretLocal = GunLocal = Recoil = 0;
@@ -392,17 +409,18 @@ FVector ARTKrab::AheadUE() const
 
 void ARTKrab::ApplyDamage(double Amount, ARTKrab* From)
 {
-	if (!bAlive || Amount <= 0) return;
-	// Игрок живучее ботов: иначе трое врагов разбирают его за несколько секунд
-	if (bPlayerControlled) Amount *= 0.4;
+	// Урон считает только сервер; на остальные устройства прочность приходит по сети
+	if (!HasAuthority() || !bAlive || Amount <= 0) return;
+	// Человек живучее ботов: иначе трое врагов разбирают его за несколько секунд. В дуэли людей фора меньше
+	if (bHuman) Amount *= From && From->bHuman ? 0.7 : 0.4;
 	// Вражеские боты бьют слабее союзных: игрок — новичок, бой должен быть выигрываемым
-	else if (From && From->Team == 1 && !From->bPlayerControlled) Amount *= 0.9;
+	else if (From && From->Team == 1 && !From->bHuman) Amount *= 0.9;
 	Hp = FMath::Max(0.0, Hp - Amount);
 	if (Hp > 0)
 	{
-		if (bPlayerControlled)
+		if (bHuman)
 		{
-			OnMessage.Broadcast(FText::Format(LOCTEXT("Hurt", "По нам попали · прочность {0} из {1}"),
+			Notify(FText::Format(LOCTEXT("Hurt", "По нам попали · прочность {0} из {1}"),
 				FText::AsNumber(FMath::CeilToInt(Hp)), FText::AsNumber(FMath::RoundToInt(MaxHp()))), false);
 		}
 		return;
@@ -410,18 +428,20 @@ void ARTKrab::ApplyDamage(double Amount, ARTKrab* From)
 
 	// Подбита: взрыв, машина исчезает, на её месте горит
 	bAlive = false;
+	ShowDeath();
+	if (bHuman) Notify(LOCTEXT("Wrecked", "Машина подбита"), false);
+	OnDied.Broadcast(this, From);
+}
+
+void ARTKrab::ShowDeath()
+{
 	Speed = YawRate = Accel = 0;
 	Control = FRTControl();
 	BurnT = Tank::BurnTime;
 	if (ARTEffects* Fx = ARTEffects::Get(this)) Fx->Explosion(CenterUE(), true);
 	SetActorHiddenInGame(true);
 	SetActorEnableCollision(false);
-	if (bPlayerControlled)
-	{
-		SetView(ERTView::Third);
-		OnMessage.Broadcast(LOCTEXT("Wrecked", "Машина подбита"), false);
-	}
-	OnDied.Broadcast(this, From);
+	if (bPlayerControlled) SetView(ERTView::Third);
 }
 
 void ARTKrab::Respawn(double InX, double InZ, double HeadingDeg)
@@ -447,6 +467,7 @@ void ARTKrab::Respawn(double InX, double InZ, double HeadingDeg)
 	SetActorEnableCollision(true);
 	Settle();
 	Control.AimPointUE = AheadUE();
+	PushPlace(true);
 }
 
 ARTKrab* ARTKrab::HitTest(UWorld* World, const FVector& P, const ARTKrab* Ignore)
@@ -878,8 +899,9 @@ void ARTKrab::Fire()
 	const FVector Up = FVector::CrossProduct(Side, Dir).GetSafeNormal();
 	Dir = (Dir + Side * FMath::Cos(A) * R + Up * FMath::Sin(A) * R).GetSafeNormal();
 
-	ARTShell::Launch(GetWorld(), Pos, Dir * Tank::MuzzleSpeed, this);
-	if (ARTEffects* Fx = ARTEffects::Get(this)) Fx->Muzzle(Pos, Dir, RT::GroundHeight(Pos.X / RT::M, Pos.Y / RT::M) * RT::M);
+	// Снаряд выпускает сервер и показывает всем. С подключившегося телефона выстрел сначала уходит на сервер
+	if (HasAuthority()) MulticastShot(Pos, Dir);
+	else ServerShot(Pos, Dir);
 
 	Reload = S.Reload;
 	Recoil = 0.45;
@@ -911,7 +933,8 @@ void ARTKrab::Tow(double InX, double InZ)
 	StalledFor = 0;
 	State = ERTTankState::Land;
 	Settle();
-	if (bPlayerControlled) OnMessage.Broadcast(LOCTEXT("Towed", "Буксир вытащил машину на сухое место"), true);
+	PushPlace(false);
+	Notify(LOCTEXT("Towed", "Буксир вытащил машину на сухое место"), true);
 }
 
 void ARTKrab::DebugPlace(double InX, double InZ, double HeadingDeg, double LookYawDeg, double LookPitchDeg, ERTView InView)
@@ -1132,8 +1155,19 @@ void ARTKrab::Tick(float DeltaSeconds)
 	if (!bBuilt) InitVehicle(Type, Team);
 	const float Dt = FMath::Min(DeltaSeconds, 0.05f);
 
+	// На подключившемся телефоне контроллер приходит по сети позже машины: ловим момент, когда она стала «нашей»
+	{
+		const APlayerController* PC = Cast<APlayerController>(GetController());
+		if ((PC && PC->IsLocalController()) != bPlayerControlled) UpdateControlMode();
+	}
+	const bool bAuth = HasAuthority();
+	// Кто считает эту машину: своё устройство — за своего игрока, сервер — за ботов. Остальные ведут копию по снимкам из сети
+	const bool bSim = bPlayerControlled || (bAuth && !bHuman);
+
 	// Игроку Control заполняет ввод, боту — внешний класс до этого кадра
 	if (bPlayerControlled) ReadInput(Dt);
+	if (!bSim) NetFollow(Dt);
+	if (!bAuth) StalledFor = bAlive && State == ERTTankState::Stalled ? StalledFor + Dt : 0.0;
 
 	if (bAlive)
 	{
@@ -1168,7 +1202,7 @@ void ARTKrab::Tick(float DeltaSeconds)
 		}
 		Aim(Dt, Control.AimPointUE);
 		AimDist = FVector::Dist(Gun->GetComponentLocation(), Control.AimPointUE) / RT::M;
-		if (Control.bFire) Fire();
+		if (bSim && Control.bFire) Fire();
 		UpdateFx(Dt);
 	}
 	else
@@ -1182,6 +1216,250 @@ void ARTKrab::Tick(float DeltaSeconds)
 		PredictImpact();
 	}
 	BlockedMsgT -= Dt;
+
+	// Сеть: кто считает машину сам, тот рассылает её снимок. Сервер — всем, телефон игрока — серверу 20 раз в секунду
+	if (bSim)
+	{
+		if (bAuth) Move = MakeMove();
+		else if ((NetSendT -= DeltaSeconds) <= 0)
+		{
+			NetSendT = 0.05;
+			ServerMove(MakeMove());
+		}
+	}
+}
+
+// ---------------------------------------------------------------- сеть
+
+void ARTKrab::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(ARTKrab, Hp);
+	DOREPLIFETIME(ARTKrab, HpBonus);
+	DOREPLIFETIME(ARTKrab, bAlive);
+	DOREPLIFETIME(ARTKrab, bHuman);
+	DOREPLIFETIME(ARTKrab, NetType);
+	DOREPLIFETIME(ARTKrab, NetTeam);
+	// Хозяину машины его же снимок не нужен: он считает её сам
+	DOREPLIFETIME_CONDITION(ARTKrab, Move, COND_SkipOwner);
+	DOREPLIFETIME(ARTKrab, StatKills);
+	DOREPLIFETIME(ARTKrab, StatDeaths);
+	DOREPLIFETIME(ARTKrab, StatBeacons);
+	DOREPLIFETIME(ARTKrab, StatCrates);
+	DOREPLIFETIME(ARTKrab, RespawnIn);
+}
+
+ARTKrab* ARTKrab::Local(const UObject* WorldContext)
+{
+	UWorld* World = WorldContext ? WorldContext->GetWorld() : nullptr;
+	APlayerController* PC = World && GEngine ? GEngine->GetFirstLocalPlayerController(World) : nullptr;
+	return PC ? Cast<ARTKrab>(PC->GetPawn()) : nullptr;
+}
+
+void ARTKrab::Notify(const FText& Msg, bool bHit)
+{
+	if (bPlayerControlled) OnMessage.Broadcast(Msg, bHit);
+	else if (HasAuthority() && bHuman) ClientNotify(Msg.ToString(), bHit);
+}
+
+void ARTKrab::ClientNotify_Implementation(const FString& Msg, bool bHit)
+{
+	OnMessage.Broadcast(FText::FromString(Msg), bHit);
+}
+
+void ARTKrab::ClientFeed_Implementation(const FString& Msg, bool bGood)
+{
+	if (ARTMatch* Match = ARTMatch::Get(this)) Match->OnEvent.Broadcast(FText::FromString(Msg), bGood);
+}
+
+void ARTKrab::SetLoadout(ERTVehicleType InType, int32 ArmorLevel)
+{
+	ArmorLevel = FMath::Clamp(ArmorLevel, 0, 3);
+	if (HasAuthority())
+	{
+		WantType = InType;
+		HpBonus = 1.0 + 0.2 * ArmorLevel;
+		return;
+	}
+	// С телефона — только когда выбор изменился
+	if (SentType == (int32)InType && SentArmor == ArmorLevel) return;
+	SentType = (int32)InType;
+	SentArmor = ArmorLevel;
+	ServerLoadout((uint8)InType, (uint8)ArmorLevel);
+}
+
+void ARTKrab::ServerLoadout_Implementation(uint8 InType, uint8 ArmorLevel)
+{
+	WantType = (ERTVehicleType)FMath::Clamp((int32)InType, 0, 2);
+	HpBonus = 1.0 + 0.2 * FMath::Clamp((int32)ArmorLevel, 0, 3);
+}
+
+FRTNetMove ARTKrab::MakeMove() const
+{
+	FRTNetMove M;
+	M.X = (float)X;
+	M.Z = (float)Z;
+	M.Heading = (float)Heading;
+	M.Speed = (float)Speed;
+	M.Throttle = (float)Control.Throttle;
+	M.Steer = (float)Control.Steer;
+	M.Aim = Control.AimPointUE;
+	M.Seq = PlaceSeq;
+	return M;
+}
+
+void ARTKrab::AcceptMove()
+{
+	NetX = Move.X;
+	NetZ = Move.Z;
+	NetHeading = Move.Heading;
+	NetSpeed = Move.Speed;
+	NetAge = 0;
+	bNetHave = true;
+}
+
+void ARTKrab::OnRep_Move()
+{
+	AcceptMove();
+}
+
+void ARTKrab::ServerMove_Implementation(const FRTNetMove& In)
+{
+	// Снимок, отправленный до возрождения или буксира, уже неверен
+	if (In.Seq != PlaceSeq)
+	{
+		// Телефон долго шлёт старый номер — значит, сообщение о перестановке до него не дошло. Повторяем
+		if (++SeqMisses > 40)
+		{
+			SeqMisses = 0;
+			ClientPlace(PlaceSeq, (float)X, (float)Z, (float)Heading, false);
+		}
+		return;
+	}
+	SeqMisses = 0;
+	Move = In;
+	AcceptMove();
+	// Раз в 10 с — строка в журнал сервера: видно, что положение игрока доходит
+	if ((NetLogT -= 0.05) <= 0)
+	{
+		NetLogT = 10;
+		UE_LOG(LogTemp, Display, TEXT("RTNet: игрок %s команда %d x=%.1f z=%.1f прочность %.0f"), *GetName(), Team, In.X, In.Z, Hp);
+	}
+}
+
+void ARTKrab::NetFollow(float Dt)
+{
+	// Копия чужой машины: едет сама по тем же законам с чужим газом и рулём, а мы плавно подтягиваем её к присланной точке
+	Control.Throttle = Move.Throttle;
+	Control.Steer = Move.Steer;
+	Control.AimPointUE = Move.Aim;
+	Control.bFire = false;
+	if (!bNetHave || !bAlive) return;
+	NetAge += Dt;
+	if (NetAge < 0.25)
+	{
+		// Между снимками цель едет дальше прежним курсом
+		NetX += FMath::Cos(NetHeading) * NetSpeed * Dt;
+		NetZ += FMath::Sin(NetHeading) * NetSpeed * Dt;
+	}
+	const double Ex = NetX - X, Ez = NetZ - Z;
+	if (bNetSnap || Ex * Ex + Ez * Ez > 6.0 * 6.0)
+	{
+		bNetSnap = false;
+		X = NetX;
+		Z = NetZ;
+		Heading = NetHeading;
+		Speed = NetSpeed;
+		Settle();
+		return;
+	}
+	const double A = 1.0 - FMath::Exp(-8.0 * Dt);
+	X += Ex * A;
+	Z += Ez * A;
+	Heading += AngleDelta(Heading, NetHeading) * A;
+	Speed += (NetSpeed - Speed) * A;
+}
+
+void ARTKrab::PushPlace(bool bResetLook)
+{
+	NetX = X;
+	NetZ = Z;
+	NetHeading = Heading;
+	NetSpeed = 0;
+	NetAge = 0;
+	if (!HasAuthority()) return;
+	if (bHuman && !bPlayerControlled)
+	{
+		// Машиной управляет подключившийся телефон: он считает её сам, поэтому новое место ему надо сообщить
+		PlaceSeq++;
+		ClientPlace(PlaceSeq, (float)X, (float)Z, (float)Heading, bResetLook);
+	}
+	Move = MakeMove();
+}
+
+void ARTKrab::ClientPlace_Implementation(uint8 Seq, float InX, float InZ, float HeadingRad, bool bResetLook)
+{
+	PlaceSeq = Seq;
+	X = InX;
+	Z = InZ;
+	Heading = HeadingRad;
+	Speed = YawRate = Accel = 0;
+	StalledFor = 0;
+	if (bResetLook)
+	{
+		TurretLocal = GunLocal = TurretSpin = Recoil = 0;
+		PitchSway = PitchVel = RollSway = RollVel = 0;
+		Reload = Spec().Reload * 0.5;
+		Spread = Tank::SpreadMin;
+		LookYaw = Heading;
+		LookPitch = StartPitch;
+		Turret->SetRelativeRotation(FRotator::ZeroRotator);
+		Gun->SetRelativeRotation(FRotator::ZeroRotator);
+		Body->SetRelativeRotation(FRotator::ZeroRotator);
+	}
+	Settle();
+	Control.AimPointUE = AheadUE();
+}
+
+void ARTKrab::ServerShot_Implementation(const FVector_NetQuantize& Pos, const FVector_NetQuantizeNormal& Dir)
+{
+	// Небольшой допуск: часы перезарядки на телефоне и на сервере идут не кадр в кадр
+	if (!bAlive || Reload > 0.4) return;
+	Reload = Spec().Reload;
+	UE_LOG(LogTemp, Display, TEXT("RTNet: выстрел игрока %s"), *GetName());
+	MulticastShot(Pos, Dir);
+}
+
+void ARTKrab::MulticastShot_Implementation(const FVector_NetQuantize& Pos, const FVector_NetQuantizeNormal& Dir)
+{
+	const FVector D = FVector(Dir).GetSafeNormal();
+	ARTShell::Launch(GetWorld(), Pos, D * Tank::MuzzleSpeed, this);
+	if (ARTEffects* Fx = ARTEffects::Get(this)) Fx->Muzzle(Pos, D, RT::GroundHeight(Pos.X / RT::M, Pos.Y / RT::M) * RT::M);
+	// Откат ствола на копиях; у стрелявшего он уже есть
+	Recoil = FMath::Max(Recoil, 0.45);
+}
+
+void ARTKrab::OnRep_Alive()
+{
+	if (!bAlive)
+	{
+		ShowDeath();
+		return;
+	}
+	// Вернулась в бой: показать и поставить сразу в новую точку
+	BurnT = 0;
+	bNetSnap = true;
+	Turret->SetRelativeRotation(FRotator::ZeroRotator);
+	Gun->SetRelativeRotation(FRotator::ZeroRotator);
+	Body->SetRelativeRotation(FRotator::ZeroRotator);
+	SetActorHiddenInGame(false);
+	SetActorEnableCollision(true);
+}
+
+void ARTKrab::OnRep_Vehicle()
+{
+	if (bBuilt && (uint8)Type == NetType && Team == (int32)NetTeam) return;
+	InitVehicle((ERTVehicleType)FMath::Clamp((int32)NetType, 0, 2), NetTeam);
 }
 
 // ---------------------------------------------------------------- сборка модели

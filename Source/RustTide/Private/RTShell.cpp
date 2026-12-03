@@ -120,20 +120,22 @@ void ARTShell::Impact(const FVector& At, bool bWater, ARTTarget* Direct, ARTKrab
 		if (bWater) Fx->Splash(At);
 		else Fx->Explosion(At, false);
 	}
+	// Урон считает только сервер. На подключившихся телефонах снаряд — картинка: летит и взрывается так же, но никого не ранит
+	const bool bAuth = GetWorld()->GetNetMode() != NM_Client;
 	int32 Destroyed = 0;
-	const bool bDamaged = ARTTarget::ApplyExplosion(GetWorld(), At, Direct, Destroyed);
+	const bool bDamaged = bAuth && ARTTarget::ApplyExplosion(GetWorld(), At, Direct, Destroyed);
 	int32 Killed = 0;
-	const bool bHitVehicle = ARTKrab::ApplyExplosion(GetWorld(), At, DirectVehicle, Shooter.Get(), Damage, Killed);
+	const bool bHitVehicle = bAuth && ARTKrab::ApplyExplosion(GetWorld(), At, DirectVehicle, Shooter.Get(), Damage, Killed);
 
 	// Камеру игрока трясёт от любого разрыва рядом, чей бы ни был снаряд
 	for (TActorIterator<ARTKrab> It(GetWorld()); It; ++It)
 	{
 		if (It->bPlayerControlled) It->AddShake(At);
 	}
-	if (Shooter)
+	if (Shooter && bAuth)
 	{
-		if (Destroyed + Killed > 0) Shooter->OnMessage.Broadcast(LOCTEXT("Destroyed", "Уничтожено"), true);
-		else if ((bDamaged || bHitVehicle) && !bWater) Shooter->OnMessage.Broadcast(LOCTEXT("Hit", "Попадание"), true);
+		if (Destroyed + Killed > 0) Shooter->Notify(LOCTEXT("Destroyed", "Уничтожено"), true);
+		else if ((bDamaged || bHitVehicle) && !bWater) Shooter->Notify(LOCTEXT("Hit", "Попадание"), true);
 	}
 }
 

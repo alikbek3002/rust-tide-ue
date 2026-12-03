@@ -34,7 +34,13 @@ public:
 
 	UPROPERTY(EditAnywhere, Category = "Tide") TArray<FRTTidePhase> Phases;
 	UPROPERTY(EditAnywhere, Category = "Tide") float Transition = 14.f;
-	UPROPERTY(EditAnywhere, Category = "Tide") bool bRunning = false;
+	UPROPERTY(EditAnywhere, Replicated, Category = "Tide") bool bRunning = false;
+
+	/** Часы сервера для подключившихся телефонов: у всех вода должна стоять одинаково. */
+	UPROPERTY(ReplicatedUsing = OnRep_Clock) float NetT = 0;
+	UPROPERTY(ReplicatedUsing = OnRep_Clock) float NetTime = 0;
+	UFUNCTION() void OnRep_Clock();
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 
 	/** Время для волн, общее у кода и материала воды. */
 	double Time = 0;

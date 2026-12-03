@@ -57,6 +57,20 @@ private:
 	double Fps = 0;               // сглаженная частота кадров, для замеров на телефоне
 	double StateAge = 0;          // с, сколько показан текущий экран (защита от случайного нажатия)
 	bool bRewardPending = false;  // лом за этот бой ещё не записан
+	int32 My = 0;                 // команда игрока этого устройства: «МЫ» на экране — это она
+
+	// ---- Игра по сети
+	bool bNetScreen = false;      // открыт экран «Игра по сети»
+	FString JoinAddr;             // адрес хозяина игры, который набирают на экране
+	FString LocalAddr;            // адрес этого телефона в сети Wi-Fi
+	double NoticeT = 0;           // сколько ещё показывать сообщение о сети на верфи, с
+	void DrawNet(ARTMatch* Match);
+	/** На подключившемся телефоне нет игрового режима: остров, эффекты и звук создаём сами. */
+	void EnsureClientWorld();
+	void HostGame();
+	void JoinGame();
+	void LeaveNet();
+	static FString FindLocalAddress();
 
 	// ---- Нажатие в этом кадре (для меню)
 	bool bPress = false;

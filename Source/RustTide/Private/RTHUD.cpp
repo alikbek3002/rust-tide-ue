@@ -19,6 +19,9 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Paths.h"
 #include "Kismet/GameplayStatics.h"
+#include "RTTide.h"
+#include "SocketSubsystem.h"
+#include "IPAddress.h"
 
 #define LOCTEXT_NAMESPACE "RustTide"
 
@@ -37,6 +40,14 @@ namespace
 	const FLinearColor ColNeutral(0.6f, 0.6f, 0.56f);
 	const FLinearColor ColWater(0.3f, 0.65f, 0.9f);
 	const FLinearColor ColShade(0.004f, 0.012f, 0.014f, 0.82f); // затемнение под меню
+
+	// ---- Игра по сети. Переживают перезагрузку уровня: при входе в сетевую игру интерфейс создаётся заново
+	const TCHAR* const RTMapPath = TEXT("/Game/RustTide/Maps/L_Port");
+	FString GNetJoinAddr;       // к кому сейчас подключаемся (пусто — никуда)
+	double GNetJoinStart = 0;   // когда начали, с
+	FText GNetNotice;           // что сказать игроку на верфи («не удалось подключиться»)
+	bool GNetWasClient = false; // были подключены к чужой игре
+	constexpr double RTJoinTimeout = 12;
 
 	FText Clock(double S)
 	{
@@ -297,7 +308,7 @@ void ARTHUD::OnMatchState(ERTMatchState NewState)
 	URTSave* Data = GetSave();
 	Data->Scrap += FMath::Max(0, Match->ScrapEarned);
 	Data->MatchesPlayed++;
-	if (Match->Winner == 0) Data->Wins++;
+	if (Match->Winner == My) Data->Wins++;
 	StoreSave();
 }
 
@@ -343,11 +354,11 @@ void ARTHUD::ReadMenuInput()
 	// Мышь на ноутбуке (в эмуляторе Android мышь приходит как палец)
 	if (!bPress && PC->WasInputKeyJustPressed(EKeys::LeftMouseButton))
 	{
-		double Mx = 0, My = 0;
-		if (PC->GetMousePosition(Mx, My))
+		double Mx = 0, MouseY = 0;
+		if (PC->GetMousePosition(Mx, MouseY))
 		{
 			bPress = true;
-			PressAt = FVector2D(Mx, My);
+			PressAt = FVector2D(Mx, MouseY);
 		}
 	}
 }
@@ -434,6 +445,27 @@ void ARTHUD::DrawShipyard(ARTMatch* Match)
 	Text(LOCTEXT("HudShipyard", "ВЕРФЬ · выбери машину"), W / 2, Y, Mute, 0.95f, true);
 	Y += LineH(0.95f) + 14 * Ui;
 	Text(FText::Format(LOCTEXT("HudRecord", "Боёв {0} · побед {1}"), FText::AsNumber(Data->MatchesPlayed), FText::AsNumber(Data->Wins)), Pad, Pad, Mute, 0.85f);
+
+	// Игра по сети: кнопка открывает отдельный экран. В сетевой игре на ней видно, кто ты и сколько игроков
+	const ENetMode NetMode = GetNetMode();
+	const bool bGuest = NetMode == NM_Client;
+	{
+		const float Nw = FMath::Min(250 * Ui, W * 0.19f);
+		const float Nh = LineH(1.2f, true) + LineH(0.75f) + 14 * Ui;
+		const FBox2D NetBox = UiBox(Pad, Pad + LineH(0.85f) + 6 * Ui, Nw, Nh);
+		const FText Players = FText::Format(LOCTEXT("HudNetPlayers", "игроков: {0}"), FText::AsNumber(Match->HumanCount()));
+		const FText NetLabel = NetMode == NM_Standalone ? LOCTEXT("HudNet", "ИГРА ПО СЕТИ") : bGuest ? LOCTEXT("HudNetGuest", "СЕТЬ: В ГОСТЯХ") : LOCTEXT("HudNetHost", "СЕТЬ: ТЫ ХОЗЯИН");
+		const FText NetSub = NetMode == NM_Standalone ? LOCTEXT("HudNetSub", "с друзьями по Wi-Fi") : Players;
+		if (MenuButton(NetBox, NetLabel, NetSub, FLinearColor(0.03f, 0.15f, 0.17f, 0.9f), true) && bReady)
+		{
+			UiClick();
+			bNetScreen = true;
+			if (JoinAddr.IsEmpty()) JoinAddr = Data->LastHost;
+			LocalAddr = FindLocalAddress();
+			return;
+		}
+	}
+	if (NoticeT > 0 && !GNetNotice.IsEmpty()) Text(GNetNotice, W / 2, Y - 12 * Ui, Hazard, 0.9f, true, false, W * 0.5f);
 	TextRight(FText::Format(LOCTEXT("HudScrap", "ЛОМ: {0}"), FText::AsNumber(Data->Scrap)), W - Pad, Pad, Hazard, 1.3f, true);
 
 	// Карточки машин: полоски скорость / броня / урон относительно лучшей из трёх
@@ -514,12 +546,14 @@ void ARTHUD::DrawShipyard(ARTMatch* Match)
 	if (MenuButton(UpBox, UpLabel, UpSub, FLinearColor(0.03f, 0.15f, 0.17f, 0.9f), bCanBuy) && bReady) BuyArmor();
 
 	const FBox2D GoBox = UiBox(X0 + RowW * 0.63f, BtnY, RowW * 0.37f, BtnH);
-	if (MenuButton(GoBox, LOCTEXT("HudGo", "В БОЙ"), LOCTEXT("HudGoSub", "Enter"), FLinearColor(0.63f, 0.13f, 0.03f, 0.9f), true) && bReady) bGo = true;
+	// По сети бой начинает хозяин игры — сразу у всех
+	if (bGuest) MenuButton(GoBox, LOCTEXT("HudWaitHost", "ЖДЁМ ХОЗЯИНА"), LOCTEXT("HudWaitHostSub", "бой начнёт тот, кто создал игру"), FLinearColor(0.63f, 0.13f, 0.03f, 0.9f), false);
+	else if (MenuButton(GoBox, LOCTEXT("HudGo", "В БОЙ"), NetMode == NM_Standalone ? LOCTEXT("HudGoSub", "Enter") : LOCTEXT("HudGoSubNet", "начать у всех игроков"), FLinearColor(0.63f, 0.13f, 0.03f, 0.9f), true) && bReady) bGo = true;
 
 	// Как играть
 	float Hy = FMath::Max(BtnY + BtnH + 16 * Ui, H - Pad - 3 * LineH(0.8f) - 8 * Ui);
 	const float MaxW = W - 2 * Pad;
-	Text(FText::Format(LOCTEXT("HudGoal2", "Цель: набрать больше очков за {0} минут. Очки дают маяки (1 в секунду), ящики с грузом (+25) и подбитые враги (+10). Вода меняет карту: следи, где будет сухо."),
+	Text(FText::Format(LOCTEXT("HudGoal2", "Цель: набрать больше очков за {0} минут. Очки дают маяки (1 в секунду), ящики с грузом (+25) и подбитые враги (+5). Вода меняет карту: следи, где будет сухо."),
 		FText::AsNumber(FMath::RoundToInt(ARTMatch::MatchLength / 60)), FText::AsNumber(FMath::RoundToInt(ARTMatch::ScoreToWin))), W / 2, Hy, Bone, 0.8f, true, false, MaxW);
 	Hy += LineH(0.8f) + 4 * Ui;
 	Text(LOCTEXT("HudHowPhone", "Телефон: слева — ехать, справа — обзор, кнопки ОГОНЬ · ПРИЦЕЛ · ВИД"), W / 2, Hy, Mute, 0.8f, true, false, MaxW);
@@ -539,9 +573,205 @@ void ARTHUD::DrawShipyard(ARTMatch* Match)
 			}
 		}
 		if (KeyHit(PC, EKeys::U)) BuyArmor();
-		if (KeyHit(PC, EKeys::Enter) || KeyHit(PC, EKeys::SpaceBar)) bGo = true;
+		if ((KeyHit(PC, EKeys::Enter) || KeyHit(PC, EKeys::SpaceBar)) && !bGuest) bGo = true;
 	}
 	if (bGo) StartBattle(Match);
+}
+
+// ---------------------------------------------------------------- игра по сети
+
+FString ARTHUD::FindLocalAddress()
+{
+	ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+	if (!Sockets) return FString();
+	auto Usable = [](const FString& A)
+	{
+		// Нужен обычный адрес домашней сети: без IPv6, без «самого себя» и без адреса «сети нет»
+		return !A.IsEmpty() && !A.Contains(TEXT(":")) && !A.StartsWith(TEXT("127.")) && !A.StartsWith(TEXT("169.254.")) && A != TEXT("0.0.0.0");
+	};
+	TArray<FString> Found;
+	TArray<TSharedPtr<FInternetAddr>> All;
+	if (Sockets->GetLocalAdapterAddresses(All))
+	{
+		for (const TSharedPtr<FInternetAddr>& Addr : All)
+		{
+			const FString A = Addr.IsValid() ? Addr->ToString(false) : FString();
+			if (Usable(A) && Found.Num() < 3) Found.AddUnique(A);
+		}
+	}
+	if (Found.Num() == 0)
+	{
+		bool bCanBind = false;
+		const FString A = Sockets->GetLocalHostAddr(*GLog, bCanBind)->ToString(false);
+		if (Usable(A)) Found.Add(A);
+	}
+	return FString::Join(Found, TEXT("  или  "));
+}
+
+void ARTHUD::HostGame()
+{
+	// Тот же уровень, но открытый для подключений (порт 7777): этот телефон становится сервером игры
+	GNetNotice = FText();
+	UGameplayStatics::OpenLevel(this, FName(RTMapPath), true, TEXT("listen"));
+}
+
+void ARTHUD::JoinGame()
+{
+	const FString Addr = JoinAddr.TrimStartAndEnd();
+	APlayerController* PC = GetOwningPlayerController();
+	if (Addr.IsEmpty() || !PC) return;
+	URTSave* Data = GetSave();
+	Data->LastHost = Addr;
+	StoreSave();
+	GNetJoinAddr = Addr;
+	GNetJoinStart = FPlatformTime::Seconds();
+	GNetNotice = FText();
+	PC->ClientTravel(Addr, TRAVEL_Absolute);
+}
+
+void ARTHUD::LeaveNet()
+{
+	// Обычная игра на одном телефоне: уровень заново, без сети
+	GNetWasClient = false;
+	GNetJoinAddr.Reset();
+	UGameplayStatics::OpenLevel(this, FName(RTMapPath), true);
+}
+
+void ARTHUD::DrawNet(ARTMatch* Match)
+{
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const float Pad = 16 * Ui;
+	APlayerController* PC = GetOwningPlayerController();
+	const ENetMode NetMode = GetNetMode();
+	const FLinearColor Teal(0.03f, 0.15f, 0.17f, 0.9f), Red(0.63f, 0.13f, 0.03f, 0.9f);
+	FillBox(UiBox(0, 0, W, H), FLinearColor(0.004f, 0.012f, 0.014f, 0.94f));
+
+	float Y = H * 0.03f;
+	Text(LOCTEXT("NetTitle", "ИГРА ПО СЕТИ"), W / 2, Y, Bone, 2.f, true, true, W * 0.6f);
+	Y += LineH(2.f, true) + 2 * Ui;
+	Text(LOCTEXT("NetHow", "Все телефоны — в одной сети Wi-Fi. Или один раздаёт точку доступа, а остальные к ней подключены."), W / 2, Y, Mute, 0.85f, true, false, W - 2 * Pad);
+	Y += LineH(0.85f) + 14 * Ui;
+
+	const float BtnH = LineH(1.2f, true) + LineH(0.75f) + 24 * Ui;
+	const FBox2D BackBox = UiBox(Pad, H - Pad - BtnH, FMath::Min(260 * Ui, W * 0.3f), BtnH);
+	const bool bBack = MenuButton(BackBox, LOCTEXT("NetBack", "НАЗАД"), LOCTEXT("NetBackSub", "на верфь"), Teal, true);
+	const float ColW = W / 2 - Pad * 1.5f;
+	const float Lx = Pad, Rx = W / 2 + Pad * 0.5f;
+
+	// Уже в сетевой игре: кто мы и как выйти
+	if (NetMode != NM_Standalone)
+	{
+		const bool bGuest = NetMode == NM_Client;
+		Text(bGuest ? LOCTEXT("NetGuest", "Ты в гостях: подключён к чужой игре") : LOCTEXT("NetHost", "Ты хозяин игры: остальные подключаются к тебе"), W / 2, Y, Ready, 1.2f, true, true, W - 2 * Pad);
+		Y += LineH(1.2f, true) + 8 * Ui;
+		if (!bGuest)
+		{
+			Text(FText::Format(LOCTEXT("NetYourAddr", "Твой адрес: {0}"), FText::FromString(LocalAddr.IsEmpty() ? TEXT("не найден — проверь Wi-Fi") : LocalAddr)), W / 2, Y, Hazard, 1.5f, true, true, W - 2 * Pad);
+			Y += LineH(1.5f, true) + 4 * Ui;
+			Text(LOCTEXT("NetYourAddrHint", "Его набирают остальные игроки: «Игра по сети» → «Подключиться»"), W / 2, Y, Mute, 0.85f, true, false, W - 2 * Pad);
+			Y += LineH(0.85f) + 8 * Ui;
+		}
+		Text(FText::Format(LOCTEXT("NetCount", "Игроков сейчас: {0}. Команды делятся поровну, свободные места занимают боты."), FText::AsNumber(Match->HumanCount())), W / 2, Y, Bone, 0.95f, true, false, W - 2 * Pad);
+		Y += LineH(0.95f) + 20 * Ui;
+		const FBox2D LeaveBox = UiBox(W / 2 - ColW / 2, Y, ColW, BtnH);
+		if (MenuButton(LeaveBox, LOCTEXT("NetLeave", "ВЫЙТИ ИЗ СЕТЕВОЙ ИГРЫ"), bGuest ? LOCTEXT("NetLeaveSubGuest", "играть одному") : LOCTEXT("NetLeaveSubHost", "гостей отключит"), Red, true) && StateAge > 0.3)
+		{
+			UiClick();
+			LeaveNet();
+			return;
+		}
+		if (bBack || (PC && KeyHit(PC, EKeys::Escape))) { UiClick(); bNetScreen = false; }
+		return;
+	}
+
+	// Идёт подключение: ждём ответа хозяина
+	if (!GNetJoinAddr.IsEmpty())
+	{
+		const int32 Left = FMath::Max(0, FMath::CeilToInt(RTJoinTimeout - (FPlatformTime::Seconds() - GNetJoinStart)));
+		Text(FText::Format(LOCTEXT("NetJoining", "Подключаюсь к {0}…"), FText::FromString(GNetJoinAddr)), W / 2, H * 0.4f, Hazard, 1.5f, true, true, W - 2 * Pad);
+		Text(FText::Format(LOCTEXT("NetJoiningLeft", "жду ответа ещё {0} с"), FText::AsNumber(Left)), W / 2, H * 0.4f + LineH(1.5f, true) + 6 * Ui, Mute, 0.9f, true);
+		if (bBack)
+		{
+			UiClick();
+			if (GEngine) GEngine->CancelAllPending();
+			GNetJoinAddr.Reset();
+		}
+		return;
+	}
+
+	// Слева — создать игру
+	float Ly = Y;
+	Text(LOCTEXT("NetStep1", "1. СОЗДАТЬ ИГРУ"), Lx, Ly, Bone, 1.2f, false, true, ColW);
+	Ly += LineH(1.2f, true) + 6 * Ui;
+	Text(LOCTEXT("NetStep1Hint", "Ты хозяин: друзья подключаются к тебе, бой начинаешь ты."), Lx, Ly, Mute, 0.85f, false, false, ColW);
+	Ly += LineH(0.85f) + 12 * Ui;
+	if (MenuButton(UiBox(Lx, Ly, ColW, BtnH), LOCTEXT("NetCreate", "СОЗДАТЬ ИГРУ"), LOCTEXT("NetCreateSub", "этот телефон станет главным"), Red, true) && StateAge > 0.3)
+	{
+		UiClick();
+		bNetScreen = false;
+		HostGame();
+		return;
+	}
+	Ly += BtnH + 14 * Ui;
+	Text(FText::Format(LOCTEXT("NetYourAddr", "Твой адрес: {0}"), FText::FromString(LocalAddr.IsEmpty() ? TEXT("не найден — проверь Wi-Fi") : LocalAddr)), Lx, Ly, Hazard, 1.1f, false, true, ColW);
+	Ly += LineH(1.1f, true) + 4 * Ui;
+	Text(LOCTEXT("NetAddrHint", "Этот адрес друзья набирают у себя справа."), Lx, Ly, Mute, 0.85f, false, false, ColW);
+
+	// Справа — подключиться: поле адреса и кнопки с цифрами
+	float Ry = Y;
+	Text(LOCTEXT("NetStep2", "2. ПОДКЛЮЧИТЬСЯ К ИГРЕ ДРУГА"), Rx, Ry, Bone, 1.2f, false, true, ColW);
+	Ry += LineH(1.2f, true) + 6 * Ui;
+	const float Gap = 6 * Ui;
+	const float Unit = (H - Pad - Ry - Gap * 5) / 6.2f; // поле, четыре ряда цифр и кнопка «Подключиться»
+	const FBox2D Field = UiBox(Rx, Ry, ColW, Unit);
+	FillBox(Field, FLinearColor(0.f, 0.f, 0.f, 0.6f));
+	Frame(Field, FLinearColor(0.85f, 0.8f, 0.7f, 0.75f), 2.f * Ui);
+	const bool bEmpty = JoinAddr.IsEmpty();
+	Text(bEmpty ? LOCTEXT("NetFieldHint", "адрес хозяина, например 192.168.1.5") : FText::FromString(JoinAddr), Rx + ColW / 2, Field.GetCenter().Y - LineH(bEmpty ? 0.85f : 1.4f, !bEmpty) / 2,
+		bEmpty ? Mute : Hazard, bEmpty ? 0.85f : 1.4f, true, !bEmpty, ColW - 20 * Ui);
+	Ry += Unit + Gap;
+
+	static const TCHAR* const Keys[12] = { TEXT("1"), TEXT("2"), TEXT("3"), TEXT("4"), TEXT("5"), TEXT("6"), TEXT("7"), TEXT("8"), TEXT("9"), TEXT("."), TEXT("0"), TEXT("<") };
+	const float Kw = (ColW - 2 * Gap) / 3;
+	FString Typed;
+	bool bErase = false;
+	for (int32 I = 0; I < 12; ++I)
+	{
+		const FBox2D Key = UiBox(Rx + (I % 3) * (Kw + Gap), Ry + (I / 3) * (Unit + Gap), Kw, Unit);
+		FillBox(Key, Teal);
+		Frame(Key, FLinearColor(0.85f, 0.8f, 0.7f, 0.5f), 1.5f * Ui);
+		Text(I == 11 ? LOCTEXT("NetErase", "стереть") : FText::FromString(Keys[I]), Key.GetCenter().X, Key.GetCenter().Y - LineH(I == 11 ? 0.9f : 1.4f, I != 11) / 2, Bone, I == 11 ? 0.9f : 1.4f, true, I != 11, Kw - 8 * Ui);
+		if (!Hit(Key)) continue;
+		if (I == 11) bErase = true;
+		else Typed = Keys[I];
+	}
+	Ry += 4 * (Unit + Gap);
+
+	// Клавиатура ноутбука — для проверки в эмуляторе
+	bool bJoin = false;
+	if (PC)
+	{
+		static const FKey Digits[10] = { EKeys::Zero, EKeys::One, EKeys::Two, EKeys::Three, EKeys::Four, EKeys::Five, EKeys::Six, EKeys::Seven, EKeys::Eight, EKeys::Nine };
+		for (int32 I = 0; I < 10; ++I)
+		{
+			if (KeyHit(PC, Digits[I])) Typed = FString::FromInt(I);
+		}
+		if (KeyHit(PC, EKeys::Period)) Typed = TEXT(".");
+		if (KeyHit(PC, EKeys::BackSpace)) bErase = true;
+		if (KeyHit(PC, EKeys::Enter)) bJoin = true;
+	}
+	if (bErase && !JoinAddr.IsEmpty()) { JoinAddr.LeftChopInline(1); UiClick(); }
+	if (!Typed.IsEmpty() && JoinAddr.Len() < 15) { JoinAddr += Typed; UiClick(); }
+
+	const bool bCanJoin = JoinAddr.Len() >= 7;
+	if (MenuButton(UiBox(Rx, Ry, ColW, Unit * 1.2f), LOCTEXT("NetJoin", "ПОДКЛЮЧИТЬСЯ"), FText::GetEmpty(), Red, bCanJoin)) bJoin = true;
+	if (bJoin && bCanJoin && StateAge > 0.3)
+	{
+		UiClick();
+		JoinGame();
+		return;
+	}
+	if (bBack || (PC && KeyHit(PC, EKeys::Escape))) { UiClick(); bNetScreen = false; }
 }
 
 // ---------------------------------------------------------------- итог боя
@@ -556,13 +786,13 @@ void ARTHUD::DrawResult(ARTMatch* Match)
 
 	FText Title = LOCTEXT("HudDraw", "НИЧЬЯ");
 	FLinearColor TitleCol = Hazard;
-	if (Match->Winner == 0) { Title = LOCTEXT("HudWin", "ПОБЕДА"); TitleCol = Ready; }
-	else if (Match->Winner == 1) { Title = LOCTEXT("HudLose", "ПОРАЖЕНИЕ"); TitleCol = FLinearColor(0.9f, 0.2f, 0.08f); }
+	if (Match->Winner == My) { Title = LOCTEXT("HudWin", "ПОБЕДА"); TitleCol = Ready; }
+	else if (Match->Winner >= 0) { Title = LOCTEXT("HudLose", "ПОРАЖЕНИЕ"); TitleCol = FLinearColor(0.9f, 0.2f, 0.08f); }
 
 	float Y = H * 0.07f;
 	Text(Title, W / 2, Y, TitleCol, 3.f, true, true, W - 2 * Pad);
 	Y += LineH(3.f, true) + 4 * Ui;
-	Text(FText::Format(LOCTEXT("HudFinalScore", "МЫ {0} : {1} ОНИ"), FText::AsNumber(FMath::FloorToInt(Match->Score[0])), FText::AsNumber(FMath::FloorToInt(Match->Score[1]))),
+	Text(FText::Format(LOCTEXT("HudFinalScore", "МЫ {0} : {1} ОНИ"), FText::AsNumber(FMath::FloorToInt(Match->Score[My])), FText::AsNumber(FMath::FloorToInt(Match->Score[1 - My]))),
 		W / 2, Y, Bone, 1.5f, true, true);
 	Y += LineH(1.5f, true) + 16 * Ui;
 	const FText Lines[4] = {
@@ -586,9 +816,13 @@ void ARTHUD::DrawResult(ARTMatch* Match)
 	const float Bw = FMath::Min(380 * Ui, W * 0.5f);
 	const float Bh = LineH(1.2f, true) + LineH(0.75f) + 24 * Ui;
 	const FBox2D Btn = UiBox(W / 2 - Bw / 2, FMath::Min(Y, H - Bh - Pad), Bw, Bh);
-	bool bGo = MenuButton(Btn, LOCTEXT("HudToShipyard", "В ВЕРФЬ"), LOCTEXT("HudToShipyardSub", "улучшить броню и выбрать машину · Enter"), FLinearColor(0.03f, 0.15f, 0.17f, 0.9f), bReady);
+	// По сети на верфь всех возвращает хозяин игры
+	const bool bGuest = GetNetMode() == NM_Client;
+	bool bGo = bGuest
+		? (MenuButton(Btn, LOCTEXT("HudWaitHost", "ЖДЁМ ХОЗЯИНА"), LOCTEXT("HudWaitHostBack", "на верфь всех вернёт тот, кто создал игру"), FLinearColor(0.03f, 0.15f, 0.17f, 0.9f), false), false)
+		: MenuButton(Btn, LOCTEXT("HudToShipyard", "В ВЕРФЬ"), LOCTEXT("HudToShipyardSub", "улучшить броню и выбрать машину · Enter"), FLinearColor(0.03f, 0.15f, 0.17f, 0.9f), bReady);
 	APlayerController* PC = GetOwningPlayerController();
-	if (PC && (KeyHit(PC, EKeys::Enter) || KeyHit(PC, EKeys::SpaceBar))) bGo = true;
+	if (PC && !bGuest && (KeyHit(PC, EKeys::Enter) || KeyHit(PC, EKeys::SpaceBar))) bGo = true;
 	if (bGo && bReady)
 	{
 		UiClick();
@@ -673,15 +907,15 @@ void ARTHUD::DrawScoreboard(ARTMatch* Match)
 	Y += L1 + 2 * Ui;
 
 	// Счёт: «МЫ 123 : 98 ОНИ»
-	TextRight(FText::Format(LOCTEXT("HudUs", "МЫ {0}"), FText::AsNumber(FMath::FloorToInt(Match->Score[0]))), W / 2 - 12 * Ui, Y, ColOurs, 1.f, true);
+	TextRight(FText::Format(LOCTEXT("HudUs", "МЫ {0}"), FText::AsNumber(FMath::FloorToInt(Match->Score[My]))), W / 2 - 12 * Ui, Y, ColOurs, 1.f, true);
 	Text(FText::FromString(TEXT(":")), W / 2, Y, Bone, 1.f, true, true);
-	Text(FText::Format(LOCTEXT("HudThem", "{0} ОНИ"), FText::AsNumber(FMath::FloorToInt(Match->Score[1]))), W / 2 + 12 * Ui, Y, ColTheirs, 1.f, false, true);
+	Text(FText::Format(LOCTEXT("HudThem", "{0} ОНИ"), FText::AsNumber(FMath::FloorToInt(Match->Score[1 - My]))), W / 2 + 12 * Ui, Y, ColTheirs, 1.f, false, true);
 	Y += L2 + 8 * Ui;
 
 	// Полоса до победы: наша растёт от середины влево, их — вправо
 	const float Half = Pw / 2 - 14 * Ui;
-	const float Ko = (float)FMath::Clamp(Match->Score[0] / ARTMatch::ScoreToWin, 0.0, 1.0);
-	const float Kt = (float)FMath::Clamp(Match->Score[1] / ARTMatch::ScoreToWin, 0.0, 1.0);
+	const float Ko = (float)FMath::Clamp(Match->Score[My] / ARTMatch::ScoreToWin, 0.0, 1.0);
+	const float Kt = (float)FMath::Clamp(Match->Score[1 - My] / ARTMatch::ScoreToWin, 0.0, 1.0);
 	FillBox(UiBox(W / 2 - Half, Y, Half * 2, Bh), FLinearColor(0.f, 0.f, 0.f, 0.55f));
 	FillBox(UiBox(W / 2 - Half * Ko, Y, Half * Ko, Bh), ColOurs);
 	FillBox(UiBox(W / 2, Y, Half * Kt, Bh), ColTheirs);
@@ -696,13 +930,15 @@ void ARTHUD::DrawScoreboard(ARTMatch* Match)
 	{
 		const FRTBeacon& B = Match->Beacons[I];
 		const FVector2D C(W / 2 + (I - (N - 1) / 2.f) * R * 3.4f, Cy);
-		const FLinearColor Col = UiOwnerColor(B.Owner);
+		// «Наш» — маяк команды игрока этого устройства; шкала захвата: плюс — к нам
+		const FLinearColor Col = UiOwnerColor(B.Owner < 0 ? -1 : B.Owner == My ? 0 : 1);
+		const double Cap = My == 0 ? B.Capture : -B.Capture;
 		Disc(C, R, FLinearColor(0.01f, 0.02f, 0.02f, 0.85f));
 		Circle(C, R, Col, 3.f * Ui);
-		const bool bSettled = (B.Owner == 0 && B.Capture >= 0.999) || (B.Owner == 1 && B.Capture <= -0.999);
-		if (!bSettled && FMath::Abs(B.Capture) > 0.01)
+		const bool bSettled = B.Owner >= 0 && FMath::Abs(B.Capture) >= 0.999;
+		if (!bSettled && FMath::Abs(Cap) > 0.01)
 		{
-			Circle(C, R + 5 * Ui, B.Capture > 0 ? ColOurs : ColTheirs, 3.f * Ui, 0.f, FMath::Min(1.f, (float)FMath::Abs(B.Capture)));
+			Circle(C, R + 5 * Ui, Cap > 0 ? ColOurs : ColTheirs, 3.f * Ui, 0.f, FMath::Min(1.f, (float)FMath::Abs(Cap)));
 		}
 		Text(UiLetter(B.Name), C.X, C.Y - LetterH / 2, Col, 1.f, true, true);
 		if (B.bFlooded) Wave(FVector2D(C.X, C.Y + R + 10 * Ui), R * 1.6f, ColWater);
@@ -739,7 +975,7 @@ void ARTHUD::DrawMarkers(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
 		const FVector Spot = RT::ToUE(B.X, Base + 8, B.Z);
 		FVector2D P = FVector2D::ZeroVector;
 		const bool bOnScreen = ScreenPoint(Spot, P, 44 * Ui);
-		const FLinearColor Col = UiOwnerColor(B.Owner);
+		const FLinearColor Col = UiOwnerColor(B.Owner < 0 ? -1 : B.Owner == My ? 0 : 1);
 		const float R = (bOnScreen ? 15.f : 12.f) * Ui;
 		Disc(P, R, FLinearColor(0.01f, 0.02f, 0.02f, 0.75f));
 		Circle(P, R, Col, 2.5f * Ui);
@@ -940,15 +1176,34 @@ void ARTHUD::DrawMatch(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
 
 // ---------------------------------------------------------------- кадр
 
+void ARTHUD::EnsureClientWorld()
+{
+	// Остров, эффекты и звук создаёт игровой режим, а он есть только на сервере.
+	// Подключившийся телефон строит их сам: остров собирается из одного и того же «зерна», поэтому у всех одинаковый
+	UWorld* World = GetWorld();
+	if (!World || World->GetNetMode() != NM_Client || ARTIsland::Get(this)) return;
+	FActorSpawnParameters P;
+	P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	World->SpawnActor<ARTEffects>(P);
+	World->SpawnActor<ARTAudio>(P);
+	TArray<FRTClearing> Clear;
+	ARTMatch::Clearings(Clear);
+	if (ARTIsland* Island = World->SpawnActor<ARTIsland>(P)) Island->Build(Clear);
+}
+
 void ARTHUD::DrawHUD()
 {
 	Super::DrawHUD();
 	if (!Canvas) return;
+	EnsureClientWorld();
 	ARTKrab* Tank = Cast<ARTKrab>(GetOwningPawn());
 	ARTTide* Tide = ARTTide::Get(this);
 	ARTMatch* Match = ARTMatch::Get(this);
 	if (!Tank || !Tide) return;
 	Bind(Tank, Tide, Match);
+	My = Tank->Team == 1 ? 1 : 0;
+	// Выбор с верфи знает сервер: по нему он соберёт нашу машину в начале боя
+	Tank->SetLoadout(Selected, GetSave()->ArmorLevel);
 
 	// Один масштаб на весь интерфейс: на телефоне 6" текст крупный
 	Ui = FMath::Clamp(Canvas->ClipY / 640.f, 1.f, 2.8f);
@@ -960,7 +1215,33 @@ void ARTHUD::DrawHUD()
 	ToastT -= Dt;
 	HitT -= Dt;
 	BannerT -= Dt;
+	NoticeT -= Dt;
 	for (FFeedLine& Line : Feed) Line.Age += Dt;
+
+	// Сеть: удалось ли подключение, не пропала ли связь
+	const ENetMode NetMode = GetNetMode();
+	if (NetMode == NM_Client)
+	{
+		GNetJoinAddr.Reset();
+		GNetWasClient = true;
+	}
+	else if (NetMode == NM_Standalone)
+	{
+		if (!GNetJoinAddr.IsEmpty() && FPlatformTime::Seconds() - GNetJoinStart > RTJoinTimeout)
+		{
+			GNetNotice = FText::Format(LOCTEXT("NetFailed", "Не удалось подключиться к {0}. Проверь адрес и что оба телефона в одной сети Wi-Fi."), FText::FromString(GNetJoinAddr));
+			NoticeT = 10;
+			GNetJoinAddr.Reset();
+			if (GEngine) GEngine->CancelAllPending();
+			bNetScreen = false;
+		}
+		else if (GNetWasClient && GNetJoinAddr.IsEmpty())
+		{
+			GNetWasClient = false;
+			GNetNotice = LOCTEXT("NetLost", "Связь с хозяином игры пропала. Ты снова играешь один.");
+			NoticeT = 10;
+		}
+	}
 	Feed.RemoveAll([](const FFeedLine& Old) { return Old.Age > 5.0; });
 
 	const ERTMatchState State = Match ? Match->State : ERTMatchState::Playing;
@@ -981,7 +1262,8 @@ void ARTHUD::DrawHUD()
 	switch (State)
 	{
 	case ERTMatchState::Shipyard:
-		if (Match) DrawShipyard(Match);
+		if (Match && (bNetScreen || (!GNetJoinAddr.IsEmpty() && NetMode == NM_Standalone))) DrawNet(Match);
+		else if (Match) DrawShipyard(Match);
 		break;
 	case ERTMatchState::Finished:
 		if (Match) DrawResult(Match);

@@ -412,5 +412,7 @@ void ARTBot::AimAndShoot(double Dt)
 
 double ARTBot::EnemyHandicap() const
 {
+	// По сети, когда за противника играют люди, форы нет
+	if (Match && Match->bVersus) return 1.0;
 	return Vehicle && Vehicle->Team == 1 ? 1.2 : 1.0;
 }

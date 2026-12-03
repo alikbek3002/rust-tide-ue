@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Pawn.h"
+#include "Engine/NetSerialization.h"
 #include "RTKrab.generated.h"
 
 class UCameraComponent;
@@ -64,6 +65,25 @@ struct FRTControl
 	bool bFire = false;
 };
 
+/**
+ * Снимок движения машины для сети: где она, куда едет и куда целится.
+ * Кто считает машину сам (свой игрок или сервер за бота), тот рассылает снимок; остальные по нему доводят свою копию.
+ */
+USTRUCT()
+struct FRTNetMove
+{
+	GENERATED_BODY()
+	UPROPERTY() float X = 0;        // м
+	UPROPERTY() float Z = 0;        // м
+	UPROPERTY() float Heading = 0;  // радианы
+	UPROPERTY() float Speed = 0;    // м/с
+	UPROPERTY() float Throttle = 0;
+	UPROPERTY() float Steer = 0;
+	UPROPERTY() FVector_NetQuantize Aim = FVector::ZeroVector;
+	/** Номер последней перестановки сервером (возрождение, буксир): сервер не слушает снимки со старым номером. */
+	UPROPERTY() uint8 Seq = 0;
+};
+
 /** Экранные кнопки для телефона. Прямоугольники считаются от размера экрана, их рисует HUD. */
 struct FRTTouchLayout
 {
@@ -90,6 +110,7 @@ public:
 	virtual void BeginPlay() override;
 	virtual void PossessedBy(AController* NewController) override;
 	virtual void UnPossessed() override;
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 
 	// ---- Машина
 	/** Тип и команда. Сразу после спавна (до или после BeginPlay): паспорт, здоровье и модель. Без вызова — «Краб» команды 0. */
@@ -99,14 +120,51 @@ public:
 
 	ERTVehicleType Type = ERTVehicleType::Crab;
 	int32 Team = 0;                    // 0 — команда игрока, 1 — противник
-	double Hp = 100;
+	UPROPERTY(Replicated) double Hp = 100;
 	/** Множитель прочности (броня с верфи: 1,2 за уровень). Ставить до InitVehicle или Respawn. */
-	double HpBonus = 1;
+	UPROPERTY(Replicated) double HpBonus = 1;
 	double MaxHp() const { return Spec().MaxHp * HpBonus; }
-	bool bAlive = true;
-	/** Сидит ли в машине игрок. Иначе камера и ввод выключены, а Control пишет бот. */
+	UPROPERTY(ReplicatedUsing = OnRep_Alive) bool bAlive = true;
+	/** Сидит ли в машине игрок ЭТОГО устройства. Иначе камера и ввод выключены, а Control пишет бот или сеть. */
 	bool bPlayerControlled = false;
+	/** В машине человек (свой или подключившийся по сети), а не бот. Ставит сервер. */
+	UPROPERTY(Replicated) bool bHuman = false;
 	FRTControl Control;
+
+	// ---- Сеть
+	/** Тип и команда для копий на других устройствах: по ним копия собирает модель. */
+	UPROPERTY(ReplicatedUsing = OnRep_Vehicle) uint8 NetType = 0;
+	UPROPERTY(ReplicatedUsing = OnRep_Vehicle) uint8 NetTeam = 0;
+	UPROPERTY(ReplicatedUsing = OnRep_Move) FRTNetMove Move;
+	/** Личный счёт игрока за бой. Считает сервер, читает интерфейс. */
+	UPROPERTY(Replicated) int32 StatKills = 0;
+	UPROPERTY(Replicated) int32 StatDeaths = 0;
+	UPROPERTY(Replicated) int32 StatBeacons = 0;
+	UPROPERTY(Replicated) int32 StatCrates = 0;
+	/** > 0, пока машина ждёт возрождения, с. */
+	UPROPERTY(Replicated) float RespawnIn = 0;
+	/** Что игрок выбрал на верфи. Знает сервер: по этому он собирает машину в начале боя. */
+	ERTVehicleType WantType = ERTVehicleType::Crab;
+	/** Сервер уже записал машину в бой (команда, место на базе). */
+	bool bAdopted = false;
+	int32 HumanIndex = 0;
+	/** Выбор с верфи: на сервере ставится сразу, с подключившегося телефона уходит на сервер. */
+	void SetLoadout(ERTVehicleType InType, int32 ArmorLevel);
+	/** Сообщение игроку этой машины («Попадание», «По нам попали»): своему — сразу, чужому — по сети. */
+	void Notify(const FText& Msg, bool bHit);
+	/** Машина игрока этого устройства (или nullptr). */
+	static ARTKrab* Local(const UObject* WorldContext);
+
+	UFUNCTION(Server, Reliable) void ServerLoadout(uint8 InType, uint8 ArmorLevel);
+	UFUNCTION(Server, Unreliable) void ServerMove(const FRTNetMove& In);
+	UFUNCTION(Server, Reliable) void ServerShot(const FVector_NetQuantize& Pos, const FVector_NetQuantizeNormal& Dir);
+	UFUNCTION(NetMulticast, Reliable) void MulticastShot(const FVector_NetQuantize& Pos, const FVector_NetQuantizeNormal& Dir);
+	UFUNCTION(Client, Reliable) void ClientPlace(uint8 Seq, float InX, float InZ, float HeadingRad, bool bResetLook);
+	UFUNCTION(Client, Reliable) void ClientNotify(const FString& Msg, bool bHit);
+	UFUNCTION(Client, Reliable) void ClientFeed(const FString& Msg, bool bGood);
+	UFUNCTION() void OnRep_Alive();
+	UFUNCTION() void OnRep_Vehicle();
+	UFUNCTION() void OnRep_Move();
 
 	void ApplyDamage(double Amount, ARTKrab* From);
 	/** Вернуть в бой: полное здоровье, точка (м) и курс (градусы). */
@@ -222,6 +280,23 @@ private:
 	double Shake = 0;
 	double FxTimer = 0;
 	double BlockedMsgT = 0;
+
+	// ---- Сеть: куда доводить копию чужой машины
+	double NetX = 0, NetZ = 0, NetHeading = 0, NetSpeed = 0;
+	double NetAge = 0;          // с после последнего снимка
+	bool bNetHave = false;      // снимок уже приходил
+	bool bNetSnap = true;       // поставить копию сразу в точку снимка, без доводки
+	double NetSendT = 0;        // до следующей отправки своего снимка на сервер, с
+	uint8 PlaceSeq = 0;
+	int32 SeqMisses = 0;        // сервер: сколько снимков подряд пришло со старым номером перестановки
+	double NetLogT = 0;         // сервер: до следующей строки в журнал, с
+	int32 SentType = -1, SentArmor = -1;
+	FRTNetMove MakeMove() const;
+	void AcceptMove();
+	void NetFollow(float Dt);
+	/** После перестановки на сервере: обновить снимок и сообщить телефону хозяина машины. */
+	void PushPlace(bool bResetLook);
+	void ShowDeath();
 
 	// ---- Ввод
 	int32 StickFinger = -1, LookFinger = -1, FireFinger = -1;

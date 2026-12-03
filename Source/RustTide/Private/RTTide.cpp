@@ -3,6 +3,7 @@
 #include "EngineUtils.h"
 #include "Kismet/KismetMaterialLibrary.h"
 #include "Materials/MaterialParameterCollection.h"
+#include "Net/UnrealNetwork.h"
 
 #define LOCTEXT_NAMESPACE "RustTide"
 
@@ -17,6 +18,10 @@ ARTTide::ARTTide()
 		{ LOCTEXT("Storm", "Шторм"), LOCTEXT("StormHint", "Над водой остались только холмы и крыши."), LOCTEXT("StormUntil", "до шторма"), 90.f, 4.6f },
 	};
 	T = Transition;
+	// Сеть: прилив один на всех. Сервер несколько раз в секунду присылает свои часы, между посылками телефон считает сам
+	bReplicates = true;
+	bAlwaysRelevant = true;
+	SetNetUpdateFrequency(4.f);
 
 	static ConstructorHelpers::FObjectFinder<UMaterialParameterCollection> MPC(TEXT("/Game/RustTide/Materials/MPC_RT_Tide.MPC_RT_Tide"));
 	Collection = MPC.Object;
@@ -81,6 +86,21 @@ void ARTTide::Skip()
 	T = PhaseStart(Next) + 0.001;
 }
 
+void ARTTide::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(ARTTide, bRunning);
+	DOREPLIFETIME(ARTTide, NetT);
+	DOREPLIFETIME(ARTTide, NetTime);
+}
+
+void ARTTide::OnRep_Clock()
+{
+	// Малую разницу не трогаем, чтобы волны не дёргались; большую (старт боя, пропуск фазы) ставим сразу
+	if (FMath::Abs(T - NetT) > 0.3) T = NetT;
+	if (FMath::Abs(Time - NetTime) > 0.3) Time = NetTime;
+}
+
 void ARTTide::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
@@ -88,6 +108,11 @@ void ARTTide::Tick(float DeltaSeconds)
 	if (bRunning)
 	{
 		T = FMath::Fmod(T + DeltaSeconds, Total());
+	}
+	if (HasAuthority())
+	{
+		NetT = (float)T;
+		NetTime = (float)Time;
 	}
 	const int32 I = PhaseIndex();
 	if (I != LastPhase)

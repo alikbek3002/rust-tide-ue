@@ -22,6 +22,8 @@ public:
 	UPROPERTY() int32 Wins = 0;
 	/** ERTVehicleType последней выбранной машины. */
 	UPROPERTY() uint8 LastVehicle = 0;
+	/** Адрес, к которому подключались в прошлый раз (игра по сети). */
+	UPROPERTY() FString LastHost;
 
 	/** Прочитать сохранение; если его нет или оно битое — новое пустое. Никогда не nullptr. */
 	static URTSave* Load();

@@ -9,6 +9,10 @@
 #include "Materials/MaterialInterface.h"
 #include "Kismet/GameplayStatics.h"
 #include "EngineUtils.h"
+#include "GameFramework/PlayerController.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "Net/UnrealNetwork.h"
 
 #define LOCTEXT_NAMESPACE "RustTide"
 
@@ -80,6 +84,12 @@ ARTMatch::ARTMatch()
 	PrimaryActorTick.TickGroup = TG_PrePhysics;
 	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 	Beacons = MakeBeacons();
+	Crates.SetNum(CratesPerPhase);
+	// Сеть: бой считает сервер, остальные получают снимок (Net) и события (MulticastSay)
+	bReplicates = true;
+	bAlwaysRelevant = true;
+	SetNetUpdateFrequency(10.f);
+	bAutoStart = FParse::Param(FCommandLine::Get(), TEXT("RTAutoStart"));
 }
 
 ARTMatch* ARTMatch::Get(const UObject* WorldContext)
@@ -108,7 +118,185 @@ void ARTMatch::Clearings(TArray<FRTClearing>& Out)
 
 ARTKrab* ARTMatch::Player() const
 {
-	return Cast<ARTKrab>(UGameplayStatics::GetPlayerPawn(this, 0));
+	// Машина игрока этого устройства. По сети у каждого телефона она своя
+	return ARTKrab::Local(this);
+}
+
+// ---------------------------------------------------------------- сеть
+
+void ARTMatch::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(ARTMatch, Net);
+}
+
+void ARTMatch::PushNet()
+{
+	Net.State = (uint8)State;
+	Net.TimeLeft = (float)TimeLeft;
+	Net.Score0 = (float)Score[0];
+	Net.Score1 = (float)Score[1];
+	Net.Winner = (int8)Winner;
+	Net.BeaconOwner.SetNum(Beacons.Num());
+	Net.BeaconCapture.SetNum(Beacons.Num());
+	for (int32 I = 0; I < Beacons.Num(); ++I)
+	{
+		Net.BeaconOwner[I] = (int8)Beacons[I].Owner;
+		Net.BeaconCapture[I] = (float)Beacons[I].Capture;
+	}
+	Net.CratePos.SetNum(Crates.Num());
+	uint8 Mask = 0;
+	for (int32 I = 0; I < Crates.Num(); ++I)
+	{
+		Net.CratePos[I] = FVector2D(Crates[I].X, Crates[I].Z);
+		if (Crates[I].bActive && I < 8) Mask |= (uint8)(1 << I);
+	}
+	Net.CrateMask = Mask;
+}
+
+void ARTMatch::PullNet()
+{
+	const ERTMatchState Old = State;
+	State = (ERTMatchState)FMath::Clamp((int32)Net.State, 0, 2);
+	TimeLeft = Net.TimeLeft;
+	Score[0] = Net.Score0;
+	Score[1] = Net.Score1;
+	Winner = Net.Winner;
+	for (int32 I = 0; I < Beacons.Num() && I < Net.BeaconOwner.Num() && I < Net.BeaconCapture.Num(); ++I)
+	{
+		Beacons[I].Owner = Net.BeaconOwner[I];
+		Beacons[I].Capture = Net.BeaconCapture[I];
+	}
+	for (int32 I = 0; I < Crates.Num() && I < Net.CratePos.Num(); ++I)
+	{
+		Crates[I].X = Net.CratePos[I].X;
+		Crates[I].Z = Net.CratePos[I].Y;
+		Crates[I].bActive = (Net.CrateMask & (1 << I)) != 0;
+	}
+	if (State != Old)
+	{
+		UpdateLocalView();
+		OnStateChanged.Broadcast(State);
+	}
+}
+
+void ARTMatch::OnRep_Net()
+{
+	PullNet();
+}
+
+void ARTMatch::MulticastSay_Implementation(const FString& ForTeam0, bool bGood0, const FString& ForTeam1, bool bGood1, ARTKrab* Skip1, ARTKrab* Skip2)
+{
+	if (GetNetMode() == NM_DedicatedServer) return;
+	const ARTKrab* L = ARTKrab::Local(this);
+	if (L && (L == Skip1 || L == Skip2)) return;
+	const bool bSecond = L && L->Team == 1;
+	OnEvent.Broadcast(FText::FromString(bSecond ? ForTeam1 : ForTeam0), bSecond ? bGood1 : bGood0);
+}
+
+void ARTMatch::Say(const FText& ForTeam0, bool bGood0, const FText& ForTeam1, bool bGood1, ARTKrab* Skip1, ARTKrab* Skip2)
+{
+	MulticastSay(ForTeam0.ToString(), bGood0, ForTeam1.ToString(), bGood1, Skip1, Skip2);
+}
+
+void ARTMatch::SayTo(ARTKrab* V, const FText& Message, bool bGood)
+{
+	if (!V) return;
+	if (V->bPlayerControlled) OnEvent.Broadcast(Message, bGood);
+	else if (V->bHuman) V->ClientFeed(Message.ToString(), bGood);
+}
+
+void ARTMatch::Humans(TArray<ARTKrab*>& Out) const
+{
+	UWorld* World = GetWorld();
+	if (!World) return;
+	for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+	{
+		const APlayerController* PC = It->Get();
+		if (ARTKrab* V = PC ? Cast<ARTKrab>(PC->GetPawn()) : nullptr) Out.Add(V);
+	}
+}
+
+int32 ARTMatch::HumanCount() const
+{
+	int32 N = 0;
+	for (TActorIterator<ARTKrab> It(GetWorld()); It; ++It) N += It->bHuman ? 1 : 0;
+	return N;
+}
+
+int32 ARTMatch::TakeSlot(ERTVehicleType InType, int32 InTeam)
+{
+	return SlotCount[InTeam == 0 ? 0 : 1][InType == ERTVehicleType::Harpoon ? 1 : 0]++;
+}
+
+void ARTMatch::AdoptHumans()
+{
+	TArray<ARTKrab*> H;
+	Humans(H);
+	for (ARTKrab* V : H)
+	{
+		if (V->bAdopted) continue;
+		// Новый игрок идёт в ту команду, где людей меньше: первый (хозяин игры) — в команду 0, второй — к противнику
+		int32 N[2] = { 0, 0 };
+		for (const ARTKrab* O : H)
+		{
+			if (O->bAdopted) N[O->Team == 0 ? 0 : 1]++;
+		}
+		const int32 T = N[1] < N[0] ? 1 : 0;
+		V->bAdopted = true;
+		V->HumanIndex = N[T];
+		if (V->Team != T) V->InitVehicle(V->Type, T);
+		if (State == ERTMatchState::Playing) EnterBattle(V);
+		else Park(V);
+		if (N[0] + N[1] > 0) SayAll(LOCTEXT("Joined", "К игре подключился ещё один игрок"), true);
+	}
+	bVersus = false;
+	for (const ARTKrab* V : H)
+	{
+		if (V->bAdopted && V->Team == 1) bVersus = true;
+	}
+}
+
+void ARTMatch::Park(ARTKrab* V)
+{
+	// На верфи: машина стоит на базе своей команды, ввод выключен
+	V->OnDied.RemoveAll(this);
+	if (V->bPlayerControlled) V->bStarted = false;
+	const FVector S = SpawnPoint(V, V->HumanIndex);
+	V->Respawn(S.X, S.Y, S.Z);
+	AllVehicles.AddUnique(V);
+}
+
+void ARTMatch::EnterBattle(ARTKrab* V)
+{
+	const int32 T = V->Team == 0 ? 0 : 1;
+	if (V->bPlayerControlled) V->bStarted = false; // иначе Start() решит, что бой уже идёт
+	V->InitVehicle(V->WantType, T);                // броня с верфи уже в HpBonus (SetLoadout)
+	V->StatKills = V->StatDeaths = V->StatBeacons = V->StatCrates = 0;
+	V->RespawnIn = 0;
+	const int32 Slot = TakeSlot(V->WantType, T);
+	Slots.Add(TWeakObjectPtr<ARTKrab>(V), Slot);
+	const FVector S = SpawnPoint(V, Slot);
+	V->Respawn(S.X, S.Y, S.Z);
+	V->OnDied.RemoveAll(this);
+	V->OnDied.AddUObject(this, &ARTMatch::HandleDeath);
+	AllVehicles.AddUnique(V);
+}
+
+void ARTMatch::UpdateLocalView()
+{
+	const ARTKrab* L = ARTKrab::Local(this);
+	if (!L) return;
+	Kills = L->StatKills;
+	Deaths = L->StatDeaths;
+	BeaconsCaptured = L->StatBeacons;
+	CratesTaken = L->StatCrates;
+	PlayerRespawnIn = L->RespawnIn;
+	if (State == ERTMatchState::Finished)
+	{
+		const int32 My = L->Team == 1 ? 1 : 0;
+		ScrapEarned = FMath::RoundToInt(Score[My] * 0.3) + Kills * 25 + BeaconsCaptured * 15 + CratesTaken * 30 + (Winner == My ? 100 : 20);
+	}
 }
 
 void ARTMatch::BeginPlay()
@@ -179,10 +367,13 @@ void ARTMatch::UpdateBeaconVisuals(double Dt)
 	if (LookMats.Num() < 4) return;
 	BlinkT += Dt;
 	const bool bBlinkOn = FMath::Fmod(BlinkT, 0.8) < 0.4;
+	// «Наш» цвет — у команды игрока этого устройства
+	const ARTKrab* Mine = ARTKrab::Local(this);
+	const int32 My = Mine && Mine->Team == 1 ? 1 : 0;
 	for (int32 I = 0; I < Beacons.Num() && I < BeaconLook.Num(); ++I)
 	{
 		const FRTBeacon& B = Beacons[I];
-		int32 Look = B.Owner < 0 ? 0 : B.Owner == 0 ? 1 : 2;
+		int32 Look = B.Owner < 0 ? 0 : B.Owner == My ? 1 : 2;
 		// Шкала ушла от значения хозяина — маяк захватывают, фонарь мигает
 		const double Settled = B.Owner < 0 ? 0.0 : B.Owner == 0 ? 1.0 : -1.0;
 		if (State == ERTMatchState::Playing && FMath::Abs(B.Capture - Settled) > 0.05 && bBlinkOn) Look = 3;
@@ -232,16 +423,17 @@ void ARTMatch::UpdateBeacons(double Dt)
 		}
 
 		// Шкала дошла до края — маяк меняет хозяина
-		if (B.Capture >= 1 && B.Owner != 0)
+		const int32 NewOwner = B.Capture >= 1 && B.Owner != 0 ? 0 : B.Capture <= -1 && B.Owner != 1 ? 1 : -1;
+		if (NewOwner >= 0)
 		{
-			B.Owner = 0;
-			BeaconsCaptured++;
-			OnEvent.Broadcast(FText::Format(LOCTEXT("BeaconOurs", "Маяк «{0}» наш"), B.Name), true);
-		}
-		else if (B.Capture <= -1 && B.Owner != 1)
-		{
-			B.Owner = 1;
-			OnEvent.Broadcast(FText::Format(LOCTEXT("BeaconTheirs", "Враги захватили маяк «{0}»"), B.Name), false);
+			B.Owner = NewOwner;
+			for (ARTKrab* V : AllVehicles)
+			{
+				if (V && V->bHuman && (V->Team == 0 ? 0 : 1) == NewOwner) V->StatBeacons++;
+			}
+			const FText OursText = FText::Format(LOCTEXT("BeaconOurs", "Маяк «{0}» наш"), B.Name);
+			const FText TheirsText = FText::Format(LOCTEXT("BeaconTheirs", "Враги захватили маяк «{0}»"), B.Name);
+			Say(NewOwner == 0 ? OursText : TheirsText, NewOwner == 0, NewOwner == 0 ? TheirsText : OursText, NewOwner == 1);
 		}
 
 		// Каждый свой маяк — очко в секунду
@@ -264,8 +456,8 @@ FVector ARTMatch::SpawnPoint(const ARTKrab* V, int32 Slot) const
 	}
 
 	// Танки — на базе, рядком через 8 м
-	static const double SlotOffset[3] = { 0, -8, 8 };
-	const double Off = SlotOffset[FMath::Clamp(Slot, 0, 2)];
+	static const double SlotOffset[4] = { 0, -8, 8, -16 };
+	const double Off = SlotOffset[FMath::Clamp(Slot, 0, 3)];
 	double X = BaseX(T) + Off;
 	double Z = BaseZ(T);
 
@@ -320,27 +512,40 @@ ARTKrab* ARTMatch::SpawnVehicle(ERTVehicleType InType, int32 InTeam, int32 Slot)
 
 void ARTMatch::SpawnBots()
 {
-	// 4 на 3: игрок + «Бульдозер», «Гарпун» и «Краб» против «Краба», «Бульдозера» и «Гарпуна». Слот 0 у своих занят игроком.
-	// Третий союзный бот — фора: пока новичок разбирается с управлением, команда не проигрывает всухую
-	SpawnVehicle(ERTVehicleType::Bulldozer, 0, 1);
-	SpawnVehicle(ERTVehicleType::Harpoon, 0, 2);
-	SpawnVehicle(ERTVehicleType::Crab, 0, 2); // танки и катера стоят в разных местах, слот 2 у танков свободен
-	SpawnVehicle(ERTVehicleType::Crab, 1, 0);
-	SpawnVehicle(ERTVehicleType::Bulldozer, 1, 1);
-	SpawnVehicle(ERTVehicleType::Harpoon, 1, 2);
+	// Один игрок: 4 на 3 — игрок + «Бульдозер», «Гарпун» и «Краб» против «Краба», «Бульдозера» и «Гарпуна».
+	// Третий союзный бот — фора: пока новичок разбирается с управлением, команда не проигрывает всухую.
+	// По сети: люди в обеих командах, каждую добираем ботами до четырёх машин, форы нет
+	int32 N[2] = { 0, 0 };
+	for (const ARTKrab* V : AllVehicles)
+	{
+		if (V && V->bHuman) N[V->Team == 0 ? 0 : 1]++;
+	}
+	bVersus = N[1] > 0;
+	static const ERTVehicleType Ally[3] = { ERTVehicleType::Bulldozer, ERTVehicleType::Harpoon, ERTVehicleType::Crab };
+	static const ERTVehicleType Foe[3] = { ERTVehicleType::Crab, ERTVehicleType::Bulldozer, ERTVehicleType::Harpoon };
+	for (int32 T = 0; T < 2; ++T)
+	{
+		const bool bSolo = T == 1 && N[1] == 0;
+		const int32 Count = bSolo ? 3 : FMath::Clamp(4 - N[T], 0, 3);
+		for (int32 I = 0; I < Count; ++I)
+		{
+			const ERTVehicleType BotType = bSolo ? Foe[I] : Ally[I];
+			SpawnVehicle(BotType, T, TakeSlot(BotType, T));
+		}
+	}
 }
 
 void ARTMatch::ClearBots()
 {
-	ARTKrab* P = Player();
 	for (ARTBot* Bot : Bots)
 	{
 		if (Bot) Bot->Destroy();
 	}
 	Bots.Reset();
+	// Машины людей остаются: они одни на всю игру
 	for (ARTKrab* V : AllVehicles)
 	{
-		if (V && V != P) V->Destroy();
+		if (IsValid(V) && !V->bHuman) V->Destroy();
 	}
 	AllVehicles.Reset();
 }
@@ -348,32 +553,34 @@ void ARTMatch::ClearBots()
 void ARTMatch::HandleDeath(ARTKrab* Victim, ARTKrab* Killer)
 {
 	if (State != ERTMatchState::Playing || !Victim) return;
-	RespawnTimers.Add(TWeakObjectPtr<ARTKrab>(Victim), Victim->Team == 1 ? EnemyRespawnDelay : RespawnDelay);
+	const int32 Vt = Victim->Team == 0 ? 0 : 1;
+	// Вражеские боты возвращаются в бой дольше — фора одиночному игроку. Люди и бой «люди против людей» — без форы
+	const double Delay = Vt == 1 && !Victim->bHuman && !bVersus ? EnemyRespawnDelay : RespawnDelay;
+	RespawnTimers.Add(TWeakObjectPtr<ARTKrab>(Victim), Delay);
 	// Подбитый враг — очки команде: бой важен сам по себе, а не только стояние на маяках
-	if (Killer && Killer->Team != Victim->Team) Score[Killer->Team == 0 ? 0 : 1] += KillPoints;
-	ARTKrab* P = Player();
-	if (Victim == P)
+	const bool bEnemyKill = Killer && Killer->Team != Victim->Team;
+	if (bEnemyKill) Score[Killer->Team == 0 ? 0 : 1] += KillPoints;
+
+	// Личные сообщения — тому, кого подбили, и тому, кто подбил
+	ARTKrab* SkipVictim = nullptr;
+	ARTKrab* SkipKiller = nullptr;
+	if (Victim->bHuman)
 	{
-		Deaths++;
-		PlayerRespawnIn = RespawnDelay;
-		OnEvent.Broadcast(LOCTEXT("PlayerDown", "Нас подбили · снова в бой через 6 с"), false);
+		Victim->StatDeaths++;
+		Victim->RespawnIn = (float)Delay;
+		SayTo(Victim, LOCTEXT("PlayerDown", "Нас подбили · снова в бой через 6 с"), false);
+		SkipVictim = Victim;
 	}
-	else if (Victim->Team != 0)
+	if (bEnemyKill && Killer->bHuman)
 	{
-		if (Killer && Killer == P)
-		{
-			Kills++;
-			OnEvent.Broadcast(FText::Format(LOCTEXT("EnemyKilled", "Враг уничтожен: {0}"), Victim->Spec().Name), true);
-		}
-		else
-		{
-			OnEvent.Broadcast(FText::Format(LOCTEXT("EnemyKilledAlly", "Союзники подбили: {0}"), Victim->Spec().Name), true);
-		}
+		Killer->StatKills++;
+		SayTo(Killer, FText::Format(LOCTEXT("EnemyKilled", "Враг уничтожен: {0}"), Victim->Spec().Name), true);
+		SkipKiller = Killer;
 	}
-	else
-	{
-		OnEvent.Broadcast(FText::Format(LOCTEXT("AllyLost", "Подбит союзник: {0}"), Victim->Spec().Name), false);
-	}
+	// Остальным: команде подбитого — потеря, противнику — успех
+	const FText Lost = FText::Format(LOCTEXT("AllyLost", "Подбит союзник: {0}"), Victim->Spec().Name);
+	const FText Won = FText::Format(LOCTEXT("EnemyKilledAlly", "Союзники подбили: {0}"), Victim->Spec().Name);
+	Say(Vt == 0 ? Lost : Won, Vt != 0, Vt == 0 ? Won : Lost, Vt == 0, SkipVictim, SkipKiller);
 }
 
 // ---------------------------------------------------------------- груз
@@ -446,7 +653,7 @@ void ARTMatch::SpawnCrates(int32 Phase)
 		const FText Where = Phase == 0 ? LOCTEXT("CratesEbb", "Груз на сухих улицах: {0} ящика")
 			: Phase == 1 ? LOCTEXT("CratesTide", "Груз всплыл на затопленных улицах: {0} ящика")
 			: LOCTEXT("CratesStorm", "Шторм разнёс груз по воде: {0} ящика");
-		OnEvent.Broadcast(FText::Format(Where, FText::AsNumber(Placed)), true);
+		SayAll(FText::Format(Where, FText::AsNumber(Placed)), true);
 	}
 }
 
@@ -456,32 +663,39 @@ void ARTMatch::UpdateCrates(double Dt)
 	if (!Tide) return;
 	if (Tide->PhaseIndex() != CratePhase) SpawnCrates(Tide->PhaseIndex());
 
-	ARTKrab* P = Player();
+	for (FRTCrate& Cr : Crates)
+	{
+		if (!Cr.bActive) continue;
+		// Кто подъехал вплотную — забрал
+		for (ARTKrab* V : AllVehicles)
+		{
+			if (!V || !V->bAlive) continue;
+			const FVector Pos = V->PosRT();
+			if (FMath::Square(Pos.X - Cr.X) + FMath::Square(Pos.Z - Cr.Z) > 5.0 * 5.0) continue;
+			Cr.bActive = false;
+			const int32 T = V->Team == 0 ? 0 : 1;
+			Score[T] += CratePoints;
+			if (V->bHuman)
+			{
+				V->StatCrates++;
+				SayTo(V, LOCTEXT("CrateMine", "Груз наш: +25 очков команде"), true);
+			}
+			const FText Ours = LOCTEXT("CrateOurs", "Союзники забрали груз");
+			const FText Theirs = LOCTEXT("CrateTheirs", "Враги забрали груз");
+			Say(T == 0 ? Ours : Theirs, T == 0, T == 0 ? Theirs : Ours, T == 1, V->bHuman ? V : nullptr);
+			break;
+		}
+	}
+}
+
+void ARTMatch::UpdateCrateVisuals()
+{
+	ARTTide* Tide = ARTTide::Get(this);
+	if (!Tide) return;
 	const double Spin = GetWorld()->GetTimeSeconds();
 	for (int32 I = 0; I < Crates.Num(); ++I)
 	{
-		FRTCrate& Cr = Crates[I];
-		// Кто подъехал вплотную — забрал
-		if (Cr.bActive)
-		{
-			for (ARTKrab* V : AllVehicles)
-			{
-				if (!V || !V->bAlive) continue;
-				const FVector Pos = V->PosRT();
-				if (FMath::Square(Pos.X - Cr.X) + FMath::Square(Pos.Z - Cr.Z) > 5.0 * 5.0) continue;
-				Cr.bActive = false;
-				const int32 T = V->Team == 0 ? 0 : 1;
-				Score[T] += CratePoints;
-				if (V == P)
-				{
-					CratesTaken++;
-					OnEvent.Broadcast(LOCTEXT("CrateMine", "Груз наш: +25 очков команде"), true);
-				}
-				else OnEvent.Broadcast(T == 0 ? LOCTEXT("CrateOurs", "Союзники забрали груз") : LOCTEXT("CrateTheirs", "Враги забрали груз"), T == 0);
-				break;
-			}
-		}
-
+		const FRTCrate& Cr = Crates[I];
 		// Ящик стоит на земле или качается на воде
 		const double Y = FMath::Max(RT::GroundHeight(Cr.X, Cr.Z), Tide->WaterY(Cr.X, Cr.Z)) + 0.55 + 0.12 * FMath::Sin(Spin * 1.7 + I);
 		for (int32 Part = 0; Part < 2; ++Part)
@@ -532,9 +746,13 @@ void ARTMatch::UpdateRespawns(double Dt)
 		Pair.Value -= Dt;
 		if (Pair.Value <= 0) Ready.Add(Pair.Key);
 	}
-	ARTKrab* P = Player();
-	const double* Left = P ? RespawnTimers.Find(TWeakObjectPtr<ARTKrab>(P)) : nullptr;
-	PlayerRespawnIn = Left ? FMath::Max(0.0, *Left) : 0.0;
+	// Каждому человеку — его отсчёт до возрождения (для экрана «Машина подбита»)
+	for (ARTKrab* V : AllVehicles)
+	{
+		if (!V || !V->bHuman) continue;
+		const double* Left = RespawnTimers.Find(TWeakObjectPtr<ARTKrab>(V));
+		V->RespawnIn = Left ? (float)FMath::Max(0.0, *Left) : 0.f;
+	}
 
 	for (const TWeakObjectPtr<ARTKrab>& Weak : Ready)
 	{
@@ -544,10 +762,10 @@ void ARTMatch::UpdateRespawns(double Dt)
 		const int32* Slot = Slots.Find(Weak);
 		const FVector S = SpawnPoint(V, Slot ? *Slot : 0);
 		V->Respawn(S.X, S.Y, S.Z);
-		if (V == P)
+		if (V->bHuman)
 		{
-			PlayerRespawnIn = 0;
-			OnEvent.Broadcast(LOCTEXT("PlayerBack", "Снова в бою"), true);
+			V->RespawnIn = 0;
+			SayTo(V, LOCTEXT("PlayerBack", "Снова в бою"), true);
 		}
 	}
 }
@@ -569,6 +787,7 @@ void ARTMatch::ResetMatch()
 	PlayerRespawnIn = 0;
 	RespawnTimers.Empty();
 	Slots.Empty();
+	SlotCount[0][0] = SlotCount[0][1] = SlotCount[1][0] = SlotCount[1][1] = 0;
 	for (FRTBeacon& B : Beacons)
 	{
 		B.Owner = -1;
@@ -577,26 +796,15 @@ void ARTMatch::ResetMatch()
 	}
 }
 
-void ARTMatch::ParkPlayer()
-{
-	ARTKrab* P = Player();
-	if (!P) return;
-	bPlayerParked = true;
-	// На верфи: машина стоит на базе, ввод выключен
-	P->OnDied.RemoveAll(this);
-	P->bStarted = false;
-	P->HpBonus = 1.0 + 0.2 * FMath::Clamp(PlayerArmorLevel, 0, 3);
-	const FVector S = SpawnPoint(P, 0);
-	P->Respawn(S.X, S.Y, S.Z);
-	AllVehicles.Reset();
-	AllVehicles.Add(P);
-}
-
 void ARTMatch::StartMatch(ERTVehicleType InPlayerType)
 {
+	// Бой начинает только сервер: один игрок — он сам, по сети — тот, кто создал игру
+	if (!HasAuthority()) return;
 	ClearBots();
 	ResetMatch();
 	PlayerType = InPlayerType;
+	ARTKrab* P = Player();
+	if (P) P->SetLoadout(InPlayerType, PlayerArmorLevel); // броня с верфи: +20 % за уровень
 
 	if (ARTTide* Tide = ARTTide::Get(this))
 	{
@@ -605,34 +813,23 @@ void ARTMatch::StartMatch(ERTVehicleType InPlayerType)
 		Tide->bRunning = true;
 	}
 
-	ARTKrab* P = Player();
-	if (P)
-	{
-		P->bStarted = false; // иначе Start() решит, что бой уже идёт
-		P->HpBonus = 1.0 + 0.2 * FMath::Clamp(PlayerArmorLevel, 0, 3); // броня с верфи: +20 % за уровень
-		P->InitVehicle(PlayerType, 0);
-		Slots.Add(TWeakObjectPtr<ARTKrab>(P), 0);
-		const FVector S = SpawnPoint(P, 0);
-		P->Respawn(S.X, S.Y, S.Z);
-		P->OnDied.RemoveAll(this);
-		P->OnDied.AddUObject(this, &ARTMatch::HandleDeath);
-		AllVehicles.Add(P);
-		bPlayerParked = true;
-	}
+	AdoptHumans();
+	TArray<ARTKrab*> H;
+	Humans(H);
+	for (ARTKrab* V : H) EnterBattle(V);
 	SpawnBots();
 
 	State = ERTMatchState::Playing;
 	if (P) P->Start();
 	OnStateChanged.Broadcast(State);
-	OnEvent.Broadcast(LOCTEXT("MatchGo2", "В бой! Маяки, груз и подбитые враги дают очки"), true);
+	SayAll(LOCTEXT("MatchGo2", "В бой! Маяки, груз и подбитые враги дают очки"), true);
+	PushNet();
 }
 
 void ARTMatch::Finish()
 {
 	TimeLeft = FMath::Max(0.0, TimeLeft);
 	Winner = Score[0] > Score[1] ? 0 : Score[1] > Score[0] ? 1 : -1;
-	ScrapEarned = FMath::RoundToInt(Score[0] * 0.3) + Kills * 25 + BeaconsCaptured * 15 + CratesTaken * 30 + (Winner == 0 ? 100 : 20);
-	PlayerRespawnIn = 0;
 	RespawnTimers.Empty();
 	State = ERTMatchState::Finished;
 
@@ -643,6 +840,7 @@ void ARTMatch::Finish()
 		V->Control.Throttle = 0;
 		V->Control.Steer = 0;
 		V->Control.bFire = false;
+		V->RespawnIn = 0;
 	}
 	if (ARTKrab* P = Player())
 	{
@@ -650,14 +848,19 @@ void ARTMatch::Finish()
 		P->SetView(ERTView::Third);
 	}
 	if (ARTTide* Tide = ARTTide::Get(this)) Tide->bRunning = false;
+	UpdateLocalView(); // лом за бой — у каждого игрока свой, считается из его личного счёта
 
-	const FText Result = Winner == 0 ? LOCTEXT("Victory", "Победа") : Winner == 1 ? LOCTEXT("Defeat", "Поражение") : LOCTEXT("Draw", "Ничья");
-	OnEvent.Broadcast(Result, Winner == 0);
+	const FText Win = LOCTEXT("Victory", "Победа");
+	const FText Lose = LOCTEXT("Defeat", "Поражение");
+	const FText Draw = LOCTEXT("Draw", "Ничья");
+	Say(Winner == 0 ? Win : Winner == 1 ? Lose : Draw, Winner == 0, Winner == 1 ? Win : Winner == 0 ? Lose : Draw, Winner == 1);
 	OnStateChanged.Broadcast(State);
+	PushNet();
 }
 
 void ARTMatch::ReturnToShipyard()
 {
+	if (!HasAuthority()) return;
 	ClearBots();
 	ResetMatch();
 	State = ERTMatchState::Shipyard;
@@ -667,8 +870,14 @@ void ARTMatch::ReturnToShipyard()
 		Tide->bRunning = false;
 		Tide->T = Tide->Transition;
 	}
-	ParkPlayer();
+	TArray<ARTKrab*> H;
+	Humans(H);
+	for (ARTKrab* V : H)
+	{
+		if (V->bAdopted) Park(V);
+	}
 	OnStateChanged.Broadcast(State);
+	PushNet();
 }
 
 // ---------------------------------------------------------------- кадр
@@ -678,8 +887,33 @@ void ARTMatch::Tick(float DeltaSeconds)
 	Super::Tick(DeltaSeconds);
 	const double Dt = FMath::Min((double)DeltaSeconds, 0.1);
 
-	// Пешка игрока появляется позже матча — ставим её на базу в первом же кадре
-	if (State == ERTMatchState::Shipyard && !bPlayerParked) ParkPlayer();
+	if (!HasAuthority())
+	{
+		// Подключившийся телефон бой не считает: только показывает то, что прислал сервер
+		const ARTTide* Tide = ARTTide::Get(this);
+		const double Water = Tide ? Tide->Level() : 0.0;
+		for (FRTBeacon& B : Beacons) B.bFlooded = B.bLowGround && Water - RT::GroundHeight(B.X, B.Z) > FloodDepth;
+		if (ARTKrab* L = ARTKrab::Local(this))
+		{
+			// Ввод включён только в бою
+			const bool bWant = State == ERTMatchState::Playing;
+			if (bWant && !L->bStarted) L->Start();
+			else if (!bWant && L->bStarted)
+			{
+				L->bStarted = false;
+				L->SetView(ERTView::Third);
+			}
+		}
+		UpdateLocalView();
+		UpdateCrateVisuals();
+		UpdateBeaconVisuals(Dt);
+		return;
+	}
+
+	// Игрок мог выйти из сетевой игры — его машины больше нет
+	AllVehicles.RemoveAll([](const TObjectPtr<ARTKrab>& V) { return !IsValid(V); });
+	// Пешка игрока появляется позже матча (а по сети — в любой момент): ставим её на базу в первом же кадре
+	AdoptHumans();
 
 	if (State == ERTMatchState::Playing)
 	{
@@ -690,7 +924,28 @@ void ARTMatch::Tick(float DeltaSeconds)
 		UpdateCrates(Dt);
 		if (TimeLeft <= 0 || Score[0] >= ScoreToWin || Score[1] >= ScoreToWin) Finish();
 	}
+
+	if (bAutoStart)
+	{
+		// Сервер без экрана: бой начинается сам через 8 с после входа первого игрока, а итог сам сменяется верфью
+		TArray<ARTKrab*> H;
+		Humans(H);
+		if (State == ERTMatchState::Shipyard)
+		{
+			AutoT = H.Num() > 0 ? AutoT + Dt : 0.0;
+			if (AutoT > 8) { AutoT = 0; StartMatch(PlayerType); }
+		}
+		else if (State == ERTMatchState::Finished || H.Num() == 0)
+		{
+			AutoT += Dt;
+			if (AutoT > 12 || H.Num() == 0) { AutoT = 0; ReturnToShipyard(); }
+		}
+	}
+
+	UpdateLocalView();
+	UpdateCrateVisuals();
 	UpdateBeaconVisuals(Dt);
+	PushNet();
 }
 
 #undef LOCTEXT_NAMESPACE
