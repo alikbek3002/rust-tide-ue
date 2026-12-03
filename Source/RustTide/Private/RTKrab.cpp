@@ -60,7 +60,7 @@ namespace Cam
 	constexpr float Fov = 60, FirstFov = 72;
 	constexpr float ScopeZoom[2] = { 4, 8 };
 	constexpr double MouseSens = 0.0035;
-	constexpr double TouchSens = 0.006;
+	constexpr double TouchTurn = 2.6; // рад за свайп во всю ширину экрана: на телефоне пикселей много, считать «на пиксель» нельзя
 	constexpr double PitchMin = -0.55, PitchMax = 0.4;
 }
 
@@ -438,7 +438,8 @@ void ARTKrab::Respawn(double InX, double InZ, double HeadingDeg)
 	Reload = Spec().Reload * 0.5;
 	Spread = Tank::SpreadMin;
 	Control = FRTControl();
-	if (bPlayerControlled) LookYaw = Heading;
+	StalledFor = 0;
+	if (bPlayerControlled) { LookYaw = Heading; LookPitch = StartPitch; }
 	Turret->SetRelativeRotation(FRotator::ZeroRotator);
 	Gun->SetRelativeRotation(FRotator::ZeroRotator);
 	Body->SetRelativeRotation(FRotator::ZeroRotator);
@@ -624,8 +625,9 @@ void ARTKrab::ReadInput(float Dt)
 			if (F == LookFinger)
 			{
 				const FVector2D D = Pt - LookLast;
-				LookYaw += D.X * Cam::TouchSens * K;
-				LookPitch = FMath::Clamp(LookPitch - D.Y * Cam::TouchSens * K, Cam::PitchMin, Cam::PitchMax);
+				const double Sens = Cam::TouchTurn / FMath::Max(1.0, (double)SizeX);
+				LookYaw += D.X * Sens * K;
+				LookPitch = FMath::Clamp(LookPitch - D.Y * Sens * K, Cam::PitchMin, Cam::PitchMax);
 				LookLast = Pt;
 			}
 			if (F == FireFinger) bFire = true;
@@ -899,6 +901,17 @@ void ARTKrab::Start()
 		Tide->bRunning = true;
 		Tide->OnPhaseChanged.Broadcast(Tide->Phase(), Tide->PhaseIndex());
 	}
+}
+
+void ARTKrab::Tow(double InX, double InZ)
+{
+	X = InX;
+	Z = InZ;
+	Speed = YawRate = Accel = 0;
+	StalledFor = 0;
+	State = ERTTankState::Land;
+	Settle();
+	if (bPlayerControlled) OnMessage.Broadcast(LOCTEXT("Towed", "Буксир вытащил машину на сухое место"), true);
 }
 
 void ARTKrab::DebugPlace(double InX, double InZ, double HeadingDeg, double LookYawDeg, double LookPitchDeg, ERTView InView)

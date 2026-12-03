@@ -375,7 +375,7 @@ def build_water(T, mpc):
     wn = T['water']['normal']
     n1 = g.tex(p1, wn, normal=True)
     n2 = g.tex(p2, wn, normal=True)
-    flat = g.lerp(0.22, 0.6, storm)
+    flat = g.lerp(0.4, 0.85, storm)
     nrm = g.lerp(g.color((0, 0, 1)), g.add(n1, n2), flat)
     g.out(nrm, unreal.MaterialProperty.MP_NORMAL)
 
@@ -383,7 +383,7 @@ def build_water(T, mpc):
     vc = g.node(unreal.MaterialExpressionVertexColor)
     ground = g.mul(g.sub(0.5, (vc, 'A')), 12.0)
     depth = g.sub(g.add(g.div(level, 100.0), wave), ground)
-    body = g.lerp(g.color((0.045, 0.085, 0.07)), g.color((0.006, 0.022, 0.03)), g.smooth(0.0, 3.5, depth))
+    body = g.lerp(g.color((0.035, 0.085, 0.075)), g.color((0.004, 0.026, 0.04)), g.smooth(0.0, 3.5, depth))
     noise = g.mask(g.tex(g.op(unreal.MaterialExpressionPanner, g.mul(xz, 0.21), t, pins=('Coordinate', 'Time'), speed_x=0.03, speed_y=0.0), wn), r=True)
     shore = g.mul(g.sub(1.0, g.smooth(0.0, 0.3, depth)), g.smooth(0.4, 0.7, g.add(noise, 0.15)))
     crest = g.mul(g.smooth(0.55, 0.95, g.add(g.div(wave, g.maxx(amp, 0.001)), g.mul(noise, 0.3))), storm)
@@ -391,8 +391,16 @@ def build_water(T, mpc):
     g.out(g.lerp(body, g.color((0.5, 0.52, 0.5)), g.mul(foam, 0.7)), unreal.MaterialProperty.MP_BASE_COLOR)
     g.out(g.lerp(g.lerp(0.25, 0.4, storm), 0.8, foam), unreal.MaterialProperty.MP_ROUGHNESS)
     g.out(0.12, unreal.MaterialProperty.MP_SPECULAR)
-    fres = g.node(unreal.MaterialExpressionFresnel, exponent=4.0, base_reflect_fraction=0.03)
-    g.out(g.mul(g.mul(g.color((0.62, 0.52, 0.42)), fres), g.sub(1.0, foam)), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    # Отражение неба считаем сами (на телефоне нет отражений в кадре): у горизонта небо светлое, в зените тёмное.
+    # Рябь наклоняет отражённый луч, поэтому вода не ровно-серая, а в тёмных и светлых полосах.
+    fres = g.node(unreal.MaterialExpressionFresnel, exponent=5.0, base_reflect_fraction=0.02)
+    refl = g.node(unreal.MaterialExpressionReflectionVectorWS)
+    up = g.sat(g.mul(g.mask(refl, b=True), 2.2))
+    sky = g.lerp(g.color((0.30, 0.27, 0.24)), g.color((0.035, 0.07, 0.12)), up)
+    # Солнечная дорожка: блик там, где отражённый луч смотрит на солнце (направление как у света в RTIsland)
+    to_sun = g.color((-0.672, -0.672, 0.309))
+    glint = g.mul(g.power(g.sat(g.op(unreal.MaterialExpressionDotProduct, refl, to_sun)), 90.0), g.color((2.6, 1.7, 0.9)))
+    g.out(g.mul(g.add(g.mul(sky, fres), glint), g.sub(1.0, foam)), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     g.out(g.maxx(g.lerp(0.6, 0.97, g.smooth(0.0, 1.8, depth)), g.mul(foam, 0.85)), unreal.MaterialProperty.MP_OPACITY)
     finish(m)
 

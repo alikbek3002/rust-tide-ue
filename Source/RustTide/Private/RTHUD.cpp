@@ -837,7 +837,10 @@ void ARTHUD::DrawMatch(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
 			StateText = Tank->CanShoot() ? LOCTEXT("Afloat", "НА ПЛАВУ") : LOCTEXT("Float", "НА ПЛАВУ · ПУШКА МОЛЧИТ");
 			StateCol = Tank->CanShoot() ? FLinearColor(0.2f, 0.6f, 0.7f) : Rust;
 			break;
-		case ERTTankState::Stalled: StateText = LOCTEXT("Stalled", "ЗАГЛОХ В ВОДЕ"); StateCol = Rust; break;
+		case ERTTankState::Stalled:
+			StateText = FText::Format(LOCTEXT("StalledTow", "ЗАГЛОХ · БУКСИР ЧЕРЕЗ {0} с"), FText::AsNumber(FMath::Max(0, FMath::CeilToInt32(ARTMatch::TowDelay - Tank->StalledFor))));
+			StateCol = Rust;
+			break;
 		case ERTTankState::Grounded: StateText = LOCTEXT("Grounded", "НА МЕЛИ"); StateCol = Hazard; break;
 		default: break;
 		}
@@ -913,7 +916,7 @@ void ARTHUD::DrawMatch(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
 	else
 	{
 		const FText Keys = bDebug
-			? LOCTEXT("HudKeysDebug", "W S газ · A D поворот · мышь обзор · ЛКМ огонь · ПКМ / Shift прицел · V из люка · колесо зум · T фаза")
+			? LOCTEXT("HudKeysDebug", "W S газ · A D поворот · стрелки обзор · пробел огонь · Shift прицел · V из люка · T фаза")
 			: LOCTEXT("HudKeys", "W S газ · A D поворот · стрелки обзор · пробел огонь · Shift прицел · V из люка");
 		Text(Keys, W / 2, H - LineH(0.8f) - 10 * Ui, Mute, 0.8f, true, false, W - 2 * Pad);
 	}

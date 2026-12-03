@@ -78,6 +78,8 @@ public:
 
 	ARTKrab* Player() const;
 	const TArray<TObjectPtr<ARTKrab>>& Vehicles() const { return AllVehicles; }
+	/** С, через сколько буксир вытащит заглохшую машину на сухое место. */
+	static constexpr double TowDelay = 5;
 
 	/** База команды (0 игрок, 1 враги): точка в метрах и курс в градусах. Можно звать до BeginPlay. */
 	static double BaseX(int32 InTeam);
@@ -90,6 +92,7 @@ protected:
 private:
 	/** Сколько ждать возрождения, с. */
 	static constexpr double RespawnDelay = 6;
+	static constexpr double EnemyRespawnDelay = 10; // враги возвращаются в бой дольше: фора игроку
 	bool bPlayerParked = false;
 	/** Что сейчас горит на маяке (0 ничей, 1 игрок, 2 враги, 3 мигает при захвате), чтобы не менять материал каждый кадр. */
 	TArray<int32> BeaconLook;
@@ -115,6 +118,8 @@ private:
 	void ClearBots();
 	void UpdateBeacons(double Dt);
 	void UpdateRespawns(double Dt);
+	/** Заглохший в воде «Бульдозер» через TowDelay секунд переезжает на ближайшее сухое место. */
+	void UpdateTows(double Dt);
 	void Finish();
 	void HandleDeath(ARTKrab* Victim, ARTKrab* Killer);
 };

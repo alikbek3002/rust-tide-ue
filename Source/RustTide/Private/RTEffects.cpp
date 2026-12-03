@@ -167,15 +167,16 @@ void ARTEffects::Explosion(const FVector& At, bool bBig)
 {
 	if (ARTAudio* Audio = ARTAudio::Get(this)) Audio->Play(ERTSound::Explosion, At, bBig ? 1.f : 0.75f);
 	const double K = bBig ? 1.8 : 1.0;
-	Flash(At, bBig ? 80000 : 40000);
+	Flash(At, bBig ? 45000 : 22000);
 	// огненный шар
 	for (int32 I = 0; I < 8; ++I)
 	{
 		FRTParticle& P = Spawn(Fire);
 		P.P = At + FVector(Rand(-80, 80), Rand(-80, 80), Rand(50, 180));
 		P.V = FVector(0, 0, Rand(100, 300));
-		P.Life = P.MaxLife = Rand(0.35, 0.6);
-		P.Size = Rand(2.5, 4) * K;
+		P.Life = P.MaxLife = Rand(0.3, 0.5);
+		P.Size = Rand(1.4, 2.4) * K;
+		P.Alpha = 0.6;
 		P.Grow = 0.6;
 		P.From = FireHot;
 		P.To = FireCool;

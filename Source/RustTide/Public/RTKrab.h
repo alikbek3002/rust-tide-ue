@@ -140,6 +140,7 @@ public:
 	ERTView View = ERTView::Third;
 	double Speed = 0;   // м/с
 	double Depth = 0;   // глубина воды под машиной, м
+	double StalledFor = 0; // с, сколько машина стоит заглохшей (считает ARTMatch, потом вызывает буксир)
 	double Reload = 0;  // с до готовности
 	double Spread = 0;  // радианы разброса
 	bool bInRange = true;
@@ -165,6 +166,8 @@ public:
 
 	void Fire();
 	/** Для автосъёмки и отладки: поставить машину и взгляд (метры, градусы). */
+	/** Буксир: переставить заглохшую машину на сухое место. Прочность и перезарядка не меняются. */
+	void Tow(double InX, double InZ);
 	void DebugPlace(double InX, double InZ, double HeadingDeg, double LookYawDeg, double LookPitchDeg, ERTView InView);
 	void Start();
 	/** Тряска камеры от взрыва рядом. */
@@ -213,7 +216,8 @@ private:
 	double BurnT = 0;           // сколько ещё горит подбитая машина
 
 	// ---- Камера
-	double LookYaw = 0, LookPitch = -0.12;
+	double LookYaw = 0, LookPitch = StartPitch;
+	static constexpr double StartPitch = -0.035; // прицел по умолчанию смотрит почти в горизонт, а не в асфальт перед машиной
 	double CamDist = 12, CamDistSmooth = 12;
 	double Shake = 0;
 	double FxTimer = 0;

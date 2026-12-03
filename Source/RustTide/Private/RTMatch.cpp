@@ -27,6 +27,7 @@ namespace
 	constexpr double ClearRadiusBase = 14;  // м, вокруг базы не строим
 	constexpr double ClearRadiusBeacon = 12;
 	constexpr double CaptureRate = 1.0 / 6; // доля шкалы в секунду на одну машину
+	constexpr double EnemyCaptureK = 0.7;   // враги захватывают медленнее: фора игроку
 	constexpr int32 MaxCounted = 2;         // больше двух машин захват не ускоряют
 	constexpr double DecayRate = 1.0 / 20;  // пустой маяк медленно возвращается к хозяину
 	constexpr double FloodDepth = 1.0;      // глубже — маяк «под водой», берут только с воды
@@ -221,7 +222,7 @@ void ARTMatch::UpdateBeacons(double Dt)
 
 		// Одна команда — шкала ползёт к ней; обе — спорный, стоит; никого — медленно к хозяину
 		if (Mine > 0 && Theirs == 0) B.Capture = FMath::Min(1.0, B.Capture + Mine * CaptureRate * Dt);
-		else if (Theirs > 0 && Mine == 0) B.Capture = FMath::Max(-1.0, B.Capture - Theirs * CaptureRate * Dt);
+		else if (Theirs > 0 && Mine == 0) B.Capture = FMath::Max(-1.0, B.Capture - Theirs * CaptureRate * EnemyCaptureK * Dt);
 		else if (Mine == 0 && Theirs == 0)
 		{
 			const double Rest = B.Owner < 0 ? 0.0 : B.Owner == 0 ? 1.0 : -1.0;
@@ -317,9 +318,11 @@ ARTKrab* ARTMatch::SpawnVehicle(ERTVehicleType InType, int32 InTeam, int32 Slot)
 
 void ARTMatch::SpawnBots()
 {
-	// 3 на 3: игрок + «Бульдозер» и «Гарпун» против «Краба», «Бульдозера» и «Гарпуна». Слот 0 у своих занят игроком
+	// 4 на 3: игрок + «Бульдозер», «Гарпун» и «Краб» против «Краба», «Бульдозера» и «Гарпуна». Слот 0 у своих занят игроком.
+	// Третий союзный бот — фора: пока новичок разбирается с управлением, команда не проигрывает всухую
 	SpawnVehicle(ERTVehicleType::Bulldozer, 0, 1);
 	SpawnVehicle(ERTVehicleType::Harpoon, 0, 2);
+	SpawnVehicle(ERTVehicleType::Crab, 0, 2); // танки и катера стоят в разных местах, слот 2 у танков свободен
 	SpawnVehicle(ERTVehicleType::Crab, 1, 0);
 	SpawnVehicle(ERTVehicleType::Bulldozer, 1, 1);
 	SpawnVehicle(ERTVehicleType::Harpoon, 1, 2);
@@ -343,7 +346,7 @@ void ARTMatch::ClearBots()
 void ARTMatch::HandleDeath(ARTKrab* Victim, ARTKrab* Killer)
 {
 	if (State != ERTMatchState::Playing || !Victim) return;
-	RespawnTimers.Add(TWeakObjectPtr<ARTKrab>(Victim), RespawnDelay);
+	RespawnTimers.Add(TWeakObjectPtr<ARTKrab>(Victim), Victim->Team == 1 ? EnemyRespawnDelay : RespawnDelay);
 	ARTKrab* P = Player();
 	if (Victim == P)
 	{
@@ -366,6 +369,35 @@ void ARTMatch::HandleDeath(ARTKrab* Victim, ARTKrab* Killer)
 	else
 	{
 		OnEvent.Broadcast(FText::Format(LOCTEXT("AllyLost", "Подбит союзник: {0}"), Victim->Spec().Name), false);
+	}
+}
+
+void ARTMatch::UpdateTows(double Dt)
+{
+	const ARTTide* Tide = ARTTide::Get(this);
+	const double Water = Tide ? Tide->Level() : 0.0;
+	for (ARTKrab* V : AllVehicles)
+	{
+		if (!V || !V->bAlive || V->State != ERTTankState::Stalled)
+		{
+			if (V) V->StalledFor = 0;
+			continue;
+		}
+		V->StalledFor += Dt;
+		if (V->StalledFor < TowDelay) continue;
+
+		// Ближайшая высота, которая останется сухой с запасом
+		const FVector P = V->PosRT();
+		double BestD = 1e9, Bx = P.X, Bz = P.Z;
+		bool bFound = false;
+		for (const FVector2D& R : DryRefuges)
+		{
+			if (RT::GroundHeight(R.X, R.Y) - Water < 1.2) continue;
+			const double D = FVector2D::Distance(R, FVector2D(P.X, P.Z));
+			if (D < BestD) { BestD = D; Bx = R.X; Bz = R.Y; bFound = true; }
+		}
+		if (bFound) V->Tow(Bx + (V->Team == 0 ? 4.0 : -4.0), Bz);
+		else V->StalledFor = 0;
 	}
 }
 
@@ -525,6 +557,7 @@ void ARTMatch::Tick(float DeltaSeconds)
 		TimeLeft = FMath::Max(0.0, TimeLeft - Dt);
 		UpdateBeacons(Dt);
 		UpdateRespawns(Dt);
+		UpdateTows(Dt);
 		if (TimeLeft <= 0 || Score[0] >= ScoreToWin || Score[1] >= ScoreToWin) Finish();
 	}
 	UpdateBeaconVisuals(Dt);
