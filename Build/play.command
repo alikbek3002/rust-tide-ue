@@ -19,7 +19,7 @@ if [ "$NEW" != "$OLD" ]; then
   echo "Ставлю свежую версию игры…"
   "$ADB" install -r -g "$APK" && "$ADB" shell "echo $NEW > /sdcard/rt_apk.md5"
 fi
-"$ADB" shell "mkdir -p $DIR && echo '../../../RustTide/RustTide.uproject -dpcvars=Android.EnableHardwareKeyboard=1' > $DIR/UECommandLine.txt"
+"$ADB" shell "mkdir -p $DIR && echo '../../../RustTide/RustTide.uproject -dpcvars=Android.EnableHardwareKeyboard=1,r.ScreenPercentage=100,r.Mobile.AntiAliasing=2,r.Mobile.AmbientOcclusion=1,r.ShadowQuality=5,r.Shadow.CSM.MaxMobileCascades=3,r.Shadow.MaxCSMResolution=2048,r.Shadow.DistanceScale=1.0' > $DIR/UECommandLine.txt"
 "$ADB" shell am force-stop $PKG
 "$ADB" shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 > /dev/null 2>&1
 
