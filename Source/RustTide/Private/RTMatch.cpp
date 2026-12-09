@@ -3,6 +3,7 @@
 #include "RTTide.h"
 #include "RTIsland.h"
 #include "RTWorld.h"
+#include "RTCampaign.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -434,6 +435,7 @@ void ARTMatch::UpdateBeacons(double Dt)
 			const FText OursText = FText::Format(LOCTEXT("BeaconOurs", "Маяк «{0}» наш"), B.Name);
 			const FText TheirsText = FText::Format(LOCTEXT("BeaconTheirs", "Враги захватили маяк «{0}»"), B.Name);
 			Say(NewOwner == 0 ? OursText : TheirsText, NewOwner == 0, NewOwner == 0 ? TheirsText : OursText, NewOwner == 1);
+			Cue(NewOwner == 0 ? ERTCue::BeaconOurs : ERTCue::BeaconTheirs);
 		}
 
 		// Каждый свой маяк — очко в секунду
@@ -523,13 +525,16 @@ void ARTMatch::SpawnBots()
 	bVersus = N[1] > 0;
 	static const ERTVehicleType Ally[3] = { ERTVehicleType::Bulldozer, ERTVehicleType::Harpoon, ERTVehicleType::Crab };
 	static const ERTVehicleType Foe[3] = { ERTVehicleType::Crab, ERTVehicleType::Bulldozer, ERTVehicleType::Harpoon };
+	const FRTMission* M = CurrentMission();
 	for (int32 T = 0; T < 2; ++T)
 	{
 		const bool bSolo = T == 1 && N[1] == 0;
-		const int32 Count = bSolo ? 3 : FMath::Clamp(4 - N[T], 0, 3);
+		int32 Count = bSolo ? 3 : FMath::Clamp(4 - N[T], 0, 3);
+		// Кампания: число ботов задаёт бой (учебный — 1 союзник на 2 слабых врага, финал — 4 врага)
+		if (M) Count = T == 0 ? FMath::Clamp(M->Allies, 0, 3) : FMath::Clamp(M->Foes, 1, 4);
 		for (int32 I = 0; I < Count; ++I)
 		{
-			const ERTVehicleType BotType = bSolo ? Foe[I] : Ally[I];
+			const ERTVehicleType BotType = T == 1 && N[1] == 0 ? Foe[I % 3] : Ally[I % 3];
 			SpawnVehicle(BotType, T, TakeSlot(BotType, T));
 		}
 	}
@@ -560,6 +565,8 @@ void ARTMatch::HandleDeath(ARTKrab* Victim, ARTKrab* Killer)
 	// Подбитый враг — очки команде: бой важен сам по себе, а не только стояние на маяках
 	const bool bEnemyKill = Killer && Killer->Team != Victim->Team;
 	if (bEnemyKill) Score[Killer->Team == 0 ? 0 : 1] += KillPoints;
+	if (bEnemyKill && Killer->Team == 0) Cue(ERTCue::Kill);
+	if (Victim->bHuman) Cue(ERTCue::Death);
 
 	// Личные сообщения — тому, кого подбили, и тому, кто подбил
 	ARTKrab* SkipVictim = nullptr;
@@ -675,6 +682,8 @@ void ARTMatch::UpdateCrates(double Dt)
 			Cr.bActive = false;
 			const int32 T = V->Team == 0 ? 0 : 1;
 			Score[T] += CratePoints;
+			GoalCrates[T]++;
+			Cue(T == 0 ? ERTCue::CrateOurs : ERTCue::CrateTheirs);
 			if (V->bHuman)
 			{
 				V->StatCrates++;
@@ -778,8 +787,15 @@ void ARTMatch::ResetMatch()
 	{
 		if (M) M->SetVisibility(false);
 	}
-	TimeLeft = MatchLength;
+	TimeLeft = Length;
 	Score[0] = Score[1] = 0;
+	GoalCrates[0] = GoalCrates[1] = 0;
+	HoldAll = 0;
+	Elapsed = 0;
+	bAllWas = false;
+	CuePhase = 0;
+	CueDone.Reset();
+	if (const FRTMission* M = CurrentMission()) CueDone.SetNumZeroed(M->Cues.Num());
 	Winner = -1;
 	Kills = Deaths = BeaconsCaptured = ScrapEarned = CratesTaken = 0;
 	CratePhase = -1;
@@ -800,6 +816,47 @@ void ARTMatch::StartMatch(ERTVehicleType InPlayerType)
 {
 	// Бой начинает только сервер: один игрок — он сам, по сети — тот, кто создал игру
 	if (!HasAuthority()) return;
+	Mission = -1;
+	Choice = -1;
+	BeginMatch(InPlayerType);
+}
+
+const FRTMission* ARTMatch::CurrentMission() const
+{
+	const TArray<FRTMission>& All = RTCampaign::Missions();
+	return All.IsValidIndex(Mission) ? &All[Mission] : nullptr;
+}
+
+void ARTMatch::StartCampaign(int32 Index, int32 InChoice, ERTVehicleType InPlayerType)
+{
+	// Кампания — только одиночная игра
+	if (!HasAuthority() || GetNetMode() != NM_Standalone || !RTCampaign::Missions().IsValidIndex(Index)) return;
+	Mission = Index;
+	Choice = InChoice;
+	BeginMatch(InPlayerType);
+}
+
+void ARTMatch::ApplyPhases(const TArray<float>& Durations)
+{
+	ARTTide* Tide = ARTTide::Get(this);
+	if (!Tide) return;
+	// Запоминаем длительности обычного боя один раз, до первой подмены
+	if (DefaultPhases.Num() == 0)
+	{
+		for (const FRTTidePhase& Ph : Tide->Phases) DefaultPhases.Add(Ph.Duration);
+	}
+	const TArray<float>& Use = Durations.Num() == Tide->Phases.Num() ? Durations : DefaultPhases;
+	for (int32 I = 0; I < Tide->Phases.Num() && I < Use.Num(); ++I) Tide->Phases[I].Duration = Use[I];
+}
+
+void ARTMatch::BeginMatch(ERTVehicleType InPlayerType)
+{
+	// Настройки боя: у кампании свои, у обычного боя — постоянные
+	const FRTMission* M = CurrentMission();
+	Length = M ? M->Length : MatchLength;
+	WinScore = M ? M->ScoreToWin : ScoreToWin;
+	FoeHandicap = M ? M->FoeHandicap : 1.2;
+	ApplyPhases(M ? M->Phases : TArray<float>());
 	ClearBots();
 	ResetMatch();
 	PlayerType = InPlayerType;
@@ -826,10 +883,10 @@ void ARTMatch::StartMatch(ERTVehicleType InPlayerType)
 	PushNet();
 }
 
-void ARTMatch::Finish()
+void ARTMatch::Finish(int32 Forced)
 {
 	TimeLeft = FMath::Max(0.0, TimeLeft);
-	Winner = Score[0] > Score[1] ? 0 : Score[1] > Score[0] ? 1 : -1;
+	Winner = Forced >= -1 ? Forced : Score[0] > Score[1] ? 0 : Score[1] > Score[0] ? 1 : -1;
 	RespawnTimers.Empty();
 	State = ERTMatchState::Finished;
 
@@ -864,6 +921,7 @@ void ARTMatch::ReturnToShipyard()
 	ClearBots();
 	ResetMatch();
 	State = ERTMatchState::Shipyard;
+	ApplyPhases(TArray<float>()); // после кампании вода снова как в обычном бою
 	if (ARTTide* Tide = ARTTide::Get(this))
 	{
 		// На верфи вода стоит: отлив
@@ -878,6 +936,77 @@ void ARTMatch::ReturnToShipyard()
 	}
 	OnStateChanged.Broadcast(State);
 	PushNet();
+}
+
+// ---------------------------------------------------------------- кампания
+
+void ARTMatch::Cue(ERTCue When, double Arg)
+{
+	const FRTMission* M = CurrentMission();
+	if (!M || State != ERTMatchState::Playing) return;
+	for (int32 I = 0; I < M->Cues.Num() && I < CueDone.Num(); ++I)
+	{
+		const FRTCue& C = M->Cues[I];
+		if (CueDone[I] || C.When != When) continue;
+		if (C.Line.Choice >= 0 && C.Line.Choice != Choice) continue;
+		// Время и удержание — «уже наступило»; фаза — ровно эта; остальные события — любое
+		const bool bDue = When == ERTCue::Time || When == ERTCue::Hold ? Arg >= C.Arg
+			: When == ERTCue::PhaseChange ? FMath::RoundToInt(Arg) == FMath::RoundToInt(C.Arg)
+			: true;
+		if (!bDue) continue;
+		CueDone[I] = true;
+		UE_LOG(LogTemp, Log, TEXT("RTRadio: бой %d, %.0f с: %s"), Mission + 1, Elapsed, *C.Line.Text.ToString());
+		OnRadio.Broadcast(C.Line);
+		return; // одна реплика за событие: следующая прозвучит в другой раз
+	}
+}
+
+void ARTMatch::UpdateCampaign(double Dt)
+{
+	const FRTMission* M = CurrentMission();
+	if (!M) return;
+	Elapsed += Dt;
+	Cue(ERTCue::Time, Elapsed);
+
+	ARTTide* Tide = ARTTide::Get(this);
+	if (Tide && Tide->PhaseIndex() != CuePhase)
+	{
+		CuePhase = Tide->PhaseIndex();
+		Cue(ERTCue::PhaseChange, CuePhase);
+	}
+
+	// Все три маяка наши?
+	bool bAll = Beacons.Num() > 0;
+	for (const FRTBeacon& B : Beacons) bAll = bAll && B.Owner == 0;
+	if (bAll)
+	{
+		if (!bAllWas)
+		{
+			Cue(ERTCue::AllBeacons);
+			// «Последний цикл»: станция получила синхронизацию — вода сразу идёт в шторм
+			if (M->bStormOnAllBeacons && Tide && Tide->PhaseIndex() != 2 && Tide->Phases.Num() > 2) Tide->T = Tide->PhaseStart(2) + 0.001;
+		}
+		HoldAll += Dt;
+		Cue(ERTCue::Hold, HoldAll);
+	}
+	else HoldAll = 0;
+	bAllWas = bAll;
+
+	// Цель боя
+	switch (M->GoalType)
+	{
+	case ERTGoal::Crates:
+		if (GoalCrates[0] >= M->GoalCount) Finish(0);
+		else if (GoalCrates[1] >= M->GoalCount) Finish(1);
+		else if (TimeLeft <= 0) Finish(GoalCrates[0] > GoalCrates[1] ? 0 : GoalCrates[1] > GoalCrates[0] ? 1 : -1);
+		break;
+	case ERTGoal::AllBeacons:
+		if (HoldAll >= M->GoalCount) Finish(0);
+		else if (TimeLeft <= 0) Finish(); // мачты не удержали — решают очки, чтобы не проиграть, ведя в счёте
+		break;
+	default:
+		break;
+	}
 }
 
 // ---------------------------------------------------------------- кадр
@@ -922,7 +1051,9 @@ void ARTMatch::Tick(float DeltaSeconds)
 		UpdateRespawns(Dt);
 		UpdateTows(Dt);
 		UpdateCrates(Dt);
-		if (TimeLeft <= 0 || Score[0] >= ScoreToWin || Score[1] >= ScoreToWin) Finish();
+		// Кампании — настоящее время кадра, как у прилива: иначе на медленном телефоне Смотритель «ошибается» в предсказании воды
+		UpdateCampaign(DeltaSeconds);
+		if (State == ERTMatchState::Playing && (TimeLeft <= 0 || Score[0] >= WinScore || Score[1] >= WinScore)) Finish();
 	}
 
 	if (bAutoStart)

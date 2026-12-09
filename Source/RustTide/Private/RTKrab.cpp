@@ -581,6 +581,9 @@ void ARTKrab::ReadInput(float Dt)
 	// Пропуск фазы прилива — только для отладки и автосъёмки (-RTDebug, -RTShots), в обычной игре кнопки нет
 	static const bool bDebug = FParse::Param(FCommandLine::Get(), TEXT("RTDebug")) || FParse::Param(FCommandLine::Get(), TEXT("RTShots"));
 	if (bDebug && Pressed(EKeys::T) && Tide) Tide->Skip();
+	// Проверка кампании без прохождения: 9 — победа, 8 — поражение
+	if (bDebug && Pressed(EKeys::Nine)) { if (ARTMatch* DbgMatch = ARTMatch::Get(this)) DbgMatch->DebugFinish(0); }
+	if (bDebug && Pressed(EKeys::Eight)) { if (ARTMatch* DbgMatch = ARTMatch::Get(this)) DbgMatch->DebugFinish(1); }
 	const bool bWheelUp = Pressed(EKeys::MouseScrollUp);
 	const bool bWheelDown = Pressed(EKeys::MouseScrollDown);
 	if (bWheelUp || bWheelDown)

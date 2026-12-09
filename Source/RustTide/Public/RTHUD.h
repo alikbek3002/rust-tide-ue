@@ -10,6 +10,9 @@
 class ARTKrab;
 class URTSave;
 
+/** Экраны кампании поверх верфи (только одиночная игра). */
+enum class ERTCampScreen : uint8 { None, List, Choice, Briefing };
+
 /**
  * Интерфейс поверх игры. Что рисовать, решает состояние боя (ARTMatch::State):
  * верфь (выбор машины, улучшение брони) → бой (счёт, таймер, маяки, прицел, кнопки для телефона) → итог.
@@ -71,6 +74,43 @@ private:
 	void JoinGame();
 	void LeaveNet();
 	static FString FindLocalAddress();
+
+	// ---- Кампания (только одиночная игра)
+	/** Реплика рации на экране боя. */
+	struct FRadioLine
+	{
+		FRTLine Line;
+		double Age = 0;
+	};
+	TArray<FRadioLine> Radio;     // последние 1–2 реплики
+	ERTCampScreen CampScreen = ERTCampScreen::None;
+	int32 CampIndex = 0;          // бой на брифинге
+	int32 IntroPage = 0;          // страница вступления
+	double CampAge = 0;           // с, сколько показан текущий экран кампании (защита от случайного нажатия)
+	int32 ResultMission = -1;     // бой кампании, который только что кончился; −1 — обычный бой
+	int32 ResultChoice = -1;      // с каким выбором шёл этот бой
+	bool bResultWin = false;
+	bool bShowEnding = false;     // после победы в финале: экран концовки
+	void OnRadioLine(const FRTLine& Line);
+	void OpenCamp(ERTCampScreen NewScreen);
+	void StartCampaignBattle(ARTMatch* Match, int32 Index);
+	/** Разбить текст на строки: первая не шире FirstW, остальные — RestW. */
+	void Wrap(const FString& S, float Scale, float FirstW, float RestW, TArray<FString>& Out) const;
+	/** Реплика: имя говорящего его цветом, за ним текст с переносом. bDraw = false — только посчитать высоту. Возвращает высоту. */
+	float SpeakLine(const FRTLine& Line, float X, float Y, float MaxW, float Scale, float Alpha, bool bDraw);
+	/** Реплики подряд; строки другого выбора (Choice ≠ InChoice) пропускаем. Возвращает высоту. */
+	float SpeakLines(const TArray<FRTLine>& Lines, float X, float Y, float MaxW, float Scale, int32 InChoice, bool bDraw);
+	/** Масштаб текста, при котором реплики влезают в высоту MaxH (не меньше 0,6). */
+	float FitLines(const TArray<FRTLine>& Lines, float MaxW, float MaxH, float Scale, int32 InChoice);
+	/** Цель боя кампании короткой строкой для табло: «Ящики: 2 из 4 · у врагов 1». */
+	FText CampGoalNow(const ARTMatch* Match) const;
+	void DrawIntro();
+	void DrawCampList();
+	void DrawCampChoice();
+	void DrawBriefing(ARTMatch* Match);
+	void DrawCampResult(ARTMatch* Match);
+	void DrawEnding(ARTMatch* Match);
+	void DrawRadio(float Top);
 
 	// ---- Нажатие в этом кадре (для меню)
 	bool bPress = false;

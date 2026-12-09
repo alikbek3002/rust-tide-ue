@@ -7,6 +7,7 @@
 #include "RTMatch.h"
 #include "RTSave.h"
 #include "RTAudio.h"
+#include "RTCampaign.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/Font.h"
@@ -48,6 +49,16 @@ namespace
 	FText GNetNotice;           // что сказать игроку на верфи («не удалось подключиться»)
 	bool GNetWasClient = false; // были подключены к чужой игре
 	constexpr double RTJoinTimeout = 12;
+
+	// ---- Кампания
+	constexpr int32 RTCampFinal = 4;    // финал: перед ним выбор
+	constexpr double RTRadioTime = 7;   // с, сколько видна реплика рации
+	const FLinearColor ColCampShade(0.004f, 0.012f, 0.014f, 0.95f); // фон экранов кампании
+	const FLinearColor ColCampBack(0.03f, 0.15f, 0.17f, 0.9f);      // «Назад», «На верфь»
+	const FLinearColor ColCampGo(0.63f, 0.13f, 0.03f, 0.9f);        // «В бой», «Ещё раз»
+	const FLinearColor ColCampMain(0.42f, 0.25f, 0.02f, 0.92f);     // кнопка «Кампания» и «Следующий бой»
+	const FLinearColor ColCampDim(0.45f, 0.45f, 0.42f, 0.8f);       // закрытый бой
+	const FLinearColor ColCampFaint(0.85f, 0.8f, 0.7f, 0.3f);       // тонкая рамка карточки
 
 	FText Clock(double S)
 	{
@@ -281,7 +292,20 @@ void ARTHUD::Bind(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
 		bMatchBound = true;
 		Match->OnEvent.AddUObject(this, &ARTHUD::OnMatchEvent);
 		Match->OnStateChanged.AddUObject(this, &ARTHUD::OnMatchState);
+		Match->OnRadio.AddUObject(this, &ARTHUD::OnRadioLine);
 	}
+}
+
+void ARTHUD::OnRadioLine(const FRTLine& Line)
+{
+	// Реплика другого выбора в финале не звучит
+	const ARTMatch* Match = ARTMatch::Get(this);
+	if (Line.Text.IsEmpty() || (Match && Line.Choice >= 0 && Line.Choice != Match->Choice)) return;
+	FRadioLine Item;
+	Item.Line = Line;
+	Radio.Add(Item);
+	while (Radio.Num() > 2) Radio.RemoveAt(0);
+	UiClick();
 }
 
 void ARTHUD::OnMatchEvent(const FText& Message, bool bGood)
@@ -299,6 +323,9 @@ void ARTHUD::OnMatchState(ERTMatchState NewState)
 	{
 		bRewardPending = true;
 		Feed.Reset();
+		Radio.Reset();
+		ResultMission = -1;
+		bShowEnding = false;
 		return;
 	}
 	// Лом за бой — ровно один раз, в момент перехода в «итог»
@@ -309,6 +336,20 @@ void ARTHUD::OnMatchState(ERTMatchState NewState)
 	Data->Scrap += FMath::Max(0, Match->ScrapEarned);
 	Data->MatchesPlayed++;
 	if (Match->Winner == My) Data->Wins++;
+	// Кампания: победа открывает следующий бой, победа в финале даёт концовку
+	if (Match->Mission >= 0 && GetNetMode() == NM_Standalone)
+	{
+		ResultMission = Match->Mission;
+		// Выбор важен только в финале: в остальных боях строки «по выбору» не показываем
+		ResultChoice = ResultMission != RTCampFinal ? -1 : Match->Choice >= 0 ? Match->Choice : Data->CampaignChoice;
+		bResultWin = Match->Winner == My;
+		bShowEnding = false;
+		if (bResultWin)
+		{
+			Data->CampaignNext = FMath::Max(Data->CampaignNext, ResultMission + 1);
+			if (ResultMission == RTCampFinal) Data->CampaignEnding = FMath::Clamp(ResultChoice, 0, 1);
+		}
+	}
 	StoreSave();
 }
 
@@ -425,6 +466,632 @@ void ARTHUD::BuyArmor()
 	UiClick();
 }
 
+void ARTHUD::OpenCamp(ERTCampScreen NewScreen)
+{
+	CampScreen = NewScreen;
+	CampAge = 0;
+}
+
+void ARTHUD::StartCampaignBattle(ARTMatch* Match, int32 Index)
+{
+	const TArray<FRTMission>& All = RTCampaign::Missions();
+	if (!Match || !All.IsValidIndex(Index)) return;
+	const FRTMission& M = All[Index];
+	URTSave* Data = GetSave();
+	// Машина: если бой разрешает любую — та, что выбрана на верфи, иначе машина боя
+	const ERTVehicleType Ride = M.bAnyVehicle ? Selected : M.Vehicle;
+	if (M.bAnyVehicle)
+	{
+		Data->LastVehicle = (uint8)Selected;
+		StoreSave();
+	}
+	UiClick();
+	CampScreen = ERTCampScreen::None;
+	Match->PlayerArmorLevel = Data->ArmorLevel;
+	Match->StartCampaign(Index, Index == RTCampFinal ? Data->CampaignChoice : -1, Ride);
+}
+
+// ---------------------------------------------------------------- реплики (вступление, брифинг, рация, итог)
+
+void ARTHUD::Wrap(const FString& S, float Scale, float FirstW, float RestW, TArray<FString>& Out) const
+{
+	TArray<FString> Paras;
+	S.ParseIntoArray(Paras, TEXT("\n"), false);
+	for (const FString& Para : Paras)
+	{
+		TArray<FString> Words;
+		Para.ParseIntoArray(Words, TEXT(" "), true);
+		FString Cur;
+		for (const FString& Word : Words)
+		{
+			const FString Try = Cur.IsEmpty() ? Word : Cur + TEXT(" ") + Word;
+			const float Limit = Out.Num() == 0 ? FirstW : RestW;
+			if (!Cur.IsEmpty() && (float)Measure(FText::FromString(Try), Scale).X > Limit)
+			{
+				Out.Add(Cur);
+				Cur = Word;
+			}
+			else
+			{
+				Cur = Try;
+			}
+		}
+		Out.Add(Cur);
+	}
+	if (Out.Num() == 0) Out.Add(FString());
+}
+
+float ARTHUD::SpeakLine(const FRTLine& Line, float X, float Y, float MaxW, float Scale, float Alpha, bool bDraw)
+{
+	const float Lh = LineH(Scale);
+	const FText Name = Line.Who == ERTSpeaker::Narrator ? FText::GetEmpty() : RTCampaign::SpeakerName(Line.Who);
+	float Indent = 0;
+	if (!Name.IsEmpty())
+	{
+		const FText Tag = FText::Format(LOCTEXT("CampHudSpeaker", "{0}:"), Name.ToUpper());
+		Indent = (float)Measure(Tag, Scale).X + 10 * Ui;
+		if (bDraw)
+		{
+			FLinearColor NameCol = RTCampaign::SpeakerColor(Line.Who);
+			NameCol.A *= Alpha;
+			Text(Tag, X, Y, NameCol, Scale);
+		}
+	}
+	// Имя длинное, а места мало — текст с новой строки
+	float FirstX = X + Indent;
+	float FirstW = MaxW - Indent;
+	float Shift = 0;
+	if (FirstW < MaxW * 0.3f)
+	{
+		FirstX = X;
+		FirstW = MaxW;
+		Shift = Lh;
+	}
+	TArray<FString> Rows;
+	Wrap(Line.Text.ToString(), Scale, FirstW, MaxW, Rows);
+	if (bDraw)
+	{
+		// Текст автора — приглушённый, речь — светлая
+		const FLinearColor Base = Name.IsEmpty() ? FLinearColor(0.72f, 0.74f, 0.7f) : Bone;
+		const FLinearColor RowCol(Base.R, Base.G, Base.B, Base.A * Alpha);
+		for (int32 I = 0; I < Rows.Num(); ++I)
+		{
+			Text(FText::FromString(Rows[I]), I == 0 ? FirstX : X, Y + Shift + I * Lh, RowCol, Scale, false, false, I == 0 ? FirstW : MaxW);
+		}
+	}
+	return Shift + Rows.Num() * Lh;
+}
+
+float ARTHUD::SpeakLines(const TArray<FRTLine>& Lines, float X, float Y, float MaxW, float Scale, int32 InChoice, bool bDraw)
+{
+	const float Gap = 8 * Ui * Scale;
+	float Hgt = 0;
+	for (const FRTLine& L : Lines)
+	{
+		if (L.Choice >= 0 && L.Choice != InChoice) continue;
+		if (Hgt > 0) Hgt += Gap;
+		Hgt += SpeakLine(L, X, Y + Hgt, MaxW, Scale, 1.f, bDraw);
+	}
+	return Hgt;
+}
+
+float ARTHUD::FitLines(const TArray<FRTLine>& Lines, float MaxW, float MaxH, float Scale, int32 InChoice)
+{
+	float K = Scale;
+	for (int32 Step = 0; Step < 4; ++Step)
+	{
+		const float Need = SpeakLines(Lines, 0, 0, MaxW, K, InChoice, false);
+		if (Need <= MaxH || K <= 0.6f) break;
+		K = FMath::Max(0.6f, K * FMath::Max(0.75f, MaxH / Need));
+	}
+	return K;
+}
+
+FText ARTHUD::CampGoalNow(const ARTMatch* Match) const
+{
+	const FRTMission* M = Match ? Match->CurrentMission() : nullptr;
+	if (!M) return FText::GetEmpty();
+	const int32 Us = My == 1 ? 1 : 0;
+	switch (M->GoalType)
+	{
+	case ERTGoal::Crates:
+		return FText::Format(LOCTEXT("CampHudGoalCrates", "Ящики: {0} из {1} · у врагов {2}"),
+			FText::AsNumber(Match->GoalCrates[Us]), FText::AsNumber(M->GoalCount), FText::AsNumber(Match->GoalCrates[1 - Us]));
+	case ERTGoal::AllBeacons:
+		if (Match->HoldAll > 0)
+		{
+			return FText::Format(LOCTEXT("CampHudGoalHold", "Все мачты наши: {0} из {1} с"), FText::AsNumber(FMath::FloorToInt(Match->HoldAll)), FText::AsNumber(M->GoalCount));
+		}
+		return FText::Format(LOCTEXT("CampHudGoalHoldStart", "Захвати все три мачты и держи {0} с"), FText::AsNumber(M->GoalCount));
+	default:
+		return M->Goal;
+	}
+}
+
+// ---------------------------------------------------------------- вступление и экраны кампании
+
+void ARTHUD::DrawIntro()
+{
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const float Pad = 16 * Ui;
+	URTSave* Data = GetSave();
+	APlayerController* PC = GetOwningPlayerController();
+	const TArray<TArray<FRTLine>>& Pages = RTCampaign::Intro();
+	const int32 Count = Pages.Num();
+	FillBox(UiBox(0, 0, W, H), FLinearColor(0.f, 0.f, 0.f, 0.97f));
+	bool bDone = Count == 0;
+	if (!bDone)
+	{
+		IntroPage = FMath::Clamp(IntroPage, 0, Count - 1);
+		const bool bLast = IntroPage == Count - 1;
+		Text(LOCTEXT("CampHudIntroTitle", "РЖАВЫЙ ПРИЛИВ · ПОСЛЕДНИЙ ЦИКЛ"), W / 2, H * 0.04f, Hazard, 1.3f, true, true, W * 0.7f);
+		Text(FText::Format(LOCTEXT("CampHudIntroPage", "{0} / {1}"), FText::AsNumber(IntroPage + 1), FText::AsNumber(Count)), W / 2, H * 0.04f + LineH(1.3f, true), Mute, 0.85f, true);
+
+		const float BtnH = LineH(1.2f, true) + LineH(0.75f) + 24 * Ui;
+		const float ColW = FMath::Min(W * 0.7f, 1100 * Ui);
+		const float Top = H * 0.2f;
+		const float Bottom = H - Pad - BtnH - 20 * Ui;
+		const TArray<FRTLine>& Page = Pages[IntroPage];
+		const float K = FitLines(Page, ColW, Bottom - Top, 1.6f, -1);
+		const float Need = SpeakLines(Page, 0, 0, ColW, K, -1, false);
+		SpeakLines(Page, W / 2 - ColW / 2, Top + FMath::Max(0.f, (Bottom - Top - Need) / 2), ColW, K, -1, true);
+
+		const FBox2D SkipBox = UiBox(Pad, H - Pad - BtnH, FMath::Min(300 * Ui, W * 0.26f), BtnH);
+		const float NextW = FMath::Min(380 * Ui, W * 0.3f);
+		const FBox2D NextBox = UiBox(W - Pad - NextW, H - Pad - BtnH, NextW, BtnH);
+		const bool bSkip = MenuButton(SkipBox, LOCTEXT("CampHudSkip", "ПРОПУСТИТЬ"), LOCTEXT("CampHudSkipSub", "Esc"), ColCampBack, true)
+			|| (PC && KeyHit(PC, EKeys::Escape));
+		const bool bNext = MenuButton(NextBox, bLast ? LOCTEXT("CampHudIntroGo", "НАЧАТЬ") : LOCTEXT("CampHudIntroNext", "ДАЛЬШЕ"), LOCTEXT("CampHudIntroNextSub", "Enter"), ColCampGo, true)
+			|| (PC && (KeyHit(PC, EKeys::Enter) || KeyHit(PC, EKeys::SpaceBar)));
+		const bool bOk = CampAge > 0.3;
+		if (bOk && bSkip)
+		{
+			UiClick();
+			bDone = true;
+		}
+		else if (bOk && bNext)
+		{
+			UiClick();
+			if (bLast) bDone = true;
+			else
+			{
+				IntroPage++;
+				CampAge = 0;
+			}
+		}
+	}
+	if (bDone)
+	{
+		Data->bIntroSeen = true;
+		IntroPage = 0;
+		CampAge = 0;
+		StoreSave();
+	}
+}
+
+void ARTHUD::DrawCampList()
+{
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const float Pad = 16 * Ui;
+	URTSave* Data = GetSave();
+	APlayerController* PC = GetOwningPlayerController();
+	const TArray<FRTMission>& All = RTCampaign::Missions();
+	const int32 N = All.Num();
+	const int32 NextFight = FMath::Max(0, Data->CampaignNext);
+	const bool bOk = StateAge > 0.3 && CampAge > 0.25;
+	FillBox(UiBox(0, 0, W, H), ColCampShade);
+
+	float Y = H * 0.03f;
+	Text(LOCTEXT("CampHudListTitle", "КАМПАНИЯ · ПОСЛЕДНИЙ ЦИКЛ"), W / 2, Y, Bone, 2.f, true, true, W * 0.7f);
+	Y += LineH(2.f, true) + 2 * Ui;
+	const bool bFinished = Data->CampaignEnding >= 0;
+	const FText Progress = bFinished
+		? FText::Format(LOCTEXT("CampHudListDone", "Кампания пройдена · концовка «{0}» · любой бой можно переиграть"), RTCampaign::EndingTitle(FMath::Clamp(Data->CampaignEnding, 0, 1)))
+		: FText::Format(LOCTEXT("CampHudListProgress", "Пройдено боёв: {0} из {1}"), FText::AsNumber(FMath::Min(NextFight, N)), FText::AsNumber(N));
+	Text(Progress, W / 2, Y, bFinished ? Hazard : Mute, 0.9f, true, false, W - 2 * Pad);
+	Y += LineH(0.9f) + 12 * Ui;
+
+	const float BtnH = LineH(1.2f, true) + LineH(0.75f) + 24 * Ui;
+	const FBox2D BackBox = UiBox(Pad, H - Pad - BtnH, FMath::Min(260 * Ui, W * 0.22f), BtnH);
+	const bool bBack = MenuButton(BackBox, LOCTEXT("CampHudListBack", "НАЗАД"), LOCTEXT("CampHudListBackSub", "на верфь · Esc"), ColCampBack, true);
+
+	// Бои списком над кнопкой «Назад»: пройденные с галочкой, следующий открыт, дальше закрыты
+	const float ColX = W * 0.14f, ColW = W * 0.72f;
+	const float Gap = 10 * Ui;
+	const float Bottom = BackBox.Min.Y - 12 * Ui;
+	const float LTitle = LineH(1.1f, true), LGoal = LineH(0.8f);
+	const float RowH = N > 0 ? FMath::Min((Bottom - Y - Gap * (N - 1)) / N, LTitle + LGoal + 30 * Ui) : 0.f;
+	const float StatusW = 190 * Ui;
+	int32 Picked = -1;
+	for (int32 I = 0; I < N; ++I)
+	{
+		const FRTMission& M = All[I];
+		const bool bPassed = I < NextFight;
+		const bool bOpen = I <= NextFight;
+		const bool bNextOne = I == NextFight;
+		const FBox2D Row = UiBox(ColX, Y + I * (RowH + Gap), ColW, RowH);
+		if (Hit(Row) && bOpen && bOk) Picked = I;
+		FillBox(Row, bOpen ? FLinearColor(0.02f, 0.05f, 0.05f, 0.92f) : FLinearColor(0.03f, 0.03f, 0.03f, 0.7f));
+		Frame(Row, bNextOne ? Hazard : bPassed ? ColOurs : ColCampFaint, (bNextOne ? 3.f : 1.5f) * Ui);
+
+		const float Cy = Row.GetCenter().Y;
+		Text(FText::AsNumber(I + 1), Row.Min.X + 36 * Ui, Cy - LineH(1.4f, true) / 2, bOpen ? Hazard : ColCampDim, 1.4f, true, true);
+		const float Tx = Row.Min.X + 72 * Ui;
+		const float TextW = Row.Max.X - StatusW - Tx - 10 * Ui;
+		const float Ty = Cy - (LTitle + LGoal) / 2;
+		Text(M.Title.ToUpper(), Tx, Ty, bOpen ? Bone : ColCampDim, 1.1f, false, true, TextW);
+		Text(M.Goal, Tx, Ty + LTitle, bOpen ? Mute : ColCampDim, 0.8f, false, false, TextW);
+
+		// Состояние справа: галочка, «открыт» или «закрыт»
+		const float Rx = Row.Max.X - 18 * Ui;
+		const float Sy = Cy - LineH(0.9f) / 2;
+		if (bPassed)
+		{
+			const FText DoneText = LOCTEXT("CampHudPassed", "пройден");
+			TextRight(DoneText, Rx, Sy, ColOurs, 0.9f);
+			const float Mx = Rx - (float)Measure(DoneText, 0.9f).X - 26 * Ui;
+			DrawLine(Mx - 10 * Ui, Cy, Mx - 3 * Ui, Cy + 8 * Ui, ColOurs, 4.f * Ui);
+			DrawLine(Mx - 3 * Ui, Cy + 8 * Ui, Mx + 11 * Ui, Cy - 9 * Ui, ColOurs, 4.f * Ui);
+		}
+		else if (bOpen)
+		{
+			TextRight(LOCTEXT("CampHudOpen", "открыт · Enter"), Rx, Sy, Hazard, 0.9f);
+		}
+		else
+		{
+			TextRight(LOCTEXT("CampHudLocked", "закрыт"), Rx, Sy, ColCampDim, 0.9f);
+		}
+	}
+
+	// Клавиатура: 1–5 — бой, Enter — следующий, Esc — назад
+	bool bEsc = false;
+	if (PC && bOk)
+	{
+		static const FKey Digits[5] = { EKeys::One, EKeys::Two, EKeys::Three, EKeys::Four, EKeys::Five };
+		for (int32 I = 0; I < 5 && I < N; ++I)
+		{
+			if (KeyHit(PC, Digits[I]) && I <= NextFight) Picked = I;
+		}
+		if (KeyHit(PC, EKeys::Enter) && N > 0) Picked = FMath::Min(NextFight, N - 1);
+		bEsc = KeyHit(PC, EKeys::Escape);
+	}
+	if (Picked >= 0)
+	{
+		UiClick();
+		CampIndex = Picked;
+		// Финал без выбора — сначала выбор
+		OpenCamp((Picked == RTCampFinal && Data->CampaignChoice < 0) ? ERTCampScreen::Choice : ERTCampScreen::Briefing);
+		return;
+	}
+	if ((bBack && bOk) || bEsc)
+	{
+		UiClick();
+		OpenCamp(ERTCampScreen::None);
+	}
+}
+
+void ARTHUD::DrawCampChoice()
+{
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const float Pad = 16 * Ui;
+	URTSave* Data = GetSave();
+	APlayerController* PC = GetOwningPlayerController();
+	const bool bOk = StateAge > 0.3 && CampAge > 0.4;
+	FillBox(UiBox(0, 0, W, H), ColCampShade);
+
+	float Y = H * 0.03f;
+	Text(LOCTEXT("CampHudChoiceTitle", "ВЫБОР ПЕРЕД ФИНАЛОМ"), W / 2, Y, Hazard, 1.6f, true, true, W * 0.7f);
+	Y += LineH(1.6f, true) + 8 * Ui;
+	const TArray<FRTLine>& Ask = RTCampaign::ChoiceQuestion();
+	const float AskW = FMath::Min(W * 0.8f, 1500 * Ui);
+	const float AskK = FitLines(Ask, AskW, H * 0.2f, 1.3f, -1);
+	Y += SpeakLines(Ask, W / 2 - AskW / 2, Y, AskW, AskK, -1, true) + 18 * Ui;
+
+	const float BtnH = LineH(1.2f, true) + LineH(0.75f) + 24 * Ui;
+	const FBox2D BackBox = UiBox(Pad, H - Pad - BtnH, FMath::Min(260 * Ui, W * 0.22f), BtnH);
+	const bool bBack = MenuButton(BackBox, LOCTEXT("CampHudChoiceBack", "НАЗАД"), LOCTEXT("CampHudChoiceBackSub", "Esc"), ColCampBack, true);
+
+	// Две большие кнопки рядом, под каждой — что будет
+	const float Gap = 30 * Ui;
+	const float OptW = FMath::Min((W - 2 * Pad - Gap) / 2, W * 0.42f);
+	const float OptH = LineH(1.2f, true) + LineH(0.75f) + 50 * Ui;
+	const float TextBottom = BackBox.Min.Y - 14 * Ui;
+	int32 Pick = -1;
+	for (int32 I = 0; I < 2; ++I)
+	{
+		const FBox2D Opt = UiBox(I == 0 ? W / 2 - Gap / 2 - OptW : W / 2 + Gap / 2, Y, OptW, OptH);
+		const FLinearColor Sc = RTCampaign::SpeakerColor(I == 0 ? ERTSpeaker::Sukhov : ERTSpeaker::Watcher);
+		const bool bCurrent = Data->CampaignChoice == I;
+		const FText Sub = bCurrent ? LOCTEXT("CampHudChoiceNow", "выбрано сейчас") : FText::Format(LOCTEXT("CampHudChoiceKey", "клавиша {0}"), FText::AsNumber(I + 1));
+		if (MenuButton(Opt, RTCampaign::ChoiceTitle(I).ToUpper(), Sub, FLinearColor(Sc.R * 0.35f, Sc.G * 0.35f, Sc.B * 0.35f, 0.92f), true) && bOk) Pick = I;
+		if (bCurrent) Frame(Opt, Hazard, 3.f * Ui);
+		const TArray<FRTLine>& About = RTCampaign::ChoiceText(I);
+		const float Ty = Opt.Max.Y + 14 * Ui;
+		const float K = FitLines(About, OptW, TextBottom - Ty, 1.2f, I);
+		SpeakLines(About, Opt.Min.X, Ty, OptW, K, I, true);
+	}
+
+	bool bEsc = false;
+	if (PC && bOk)
+	{
+		if (KeyHit(PC, EKeys::One)) Pick = 0;
+		if (KeyHit(PC, EKeys::Two)) Pick = 1;
+		if (KeyHit(PC, EKeys::Enter) && Data->CampaignChoice >= 0) Pick = FMath::Clamp(Data->CampaignChoice, 0, 1);
+		bEsc = KeyHit(PC, EKeys::Escape);
+	}
+	if (Pick >= 0)
+	{
+		UiClick();
+		Data->CampaignChoice = Pick;
+		StoreSave();
+		CampIndex = RTCampFinal;
+		OpenCamp(ERTCampScreen::Briefing);
+		return;
+	}
+	if ((bBack && bOk) || bEsc)
+	{
+		UiClick();
+		OpenCamp(Data->CampaignChoice >= 0 ? ERTCampScreen::Briefing : ERTCampScreen::List);
+	}
+}
+
+void ARTHUD::DrawBriefing(ARTMatch* Match)
+{
+	const TArray<FRTMission>& All = RTCampaign::Missions();
+	if (!All.IsValidIndex(CampIndex))
+	{
+		OpenCamp(ERTCampScreen::List);
+		return;
+	}
+	URTSave* Data = GetSave();
+	const bool bFinal = CampIndex == RTCampFinal;
+	if (bFinal && Data->CampaignChoice < 0)
+	{
+		OpenCamp(ERTCampScreen::Choice);
+		return;
+	}
+	const FRTMission& M = All[CampIndex];
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const float Pad = 16 * Ui;
+	APlayerController* PC = GetOwningPlayerController();
+	const bool bOk = StateAge > 0.3 && CampAge > 0.3;
+	const int32 Pick = bFinal ? FMath::Clamp(Data->CampaignChoice, 0, 1) : -1;
+	FillBox(UiBox(0, 0, W, H), ColCampShade);
+
+	// Шапка: номер, название, цель, машина
+	float Y = H * 0.03f;
+	Text(FText::Format(LOCTEXT("CampHudFightNo", "БОЙ {0} ИЗ {1}"), FText::AsNumber(CampIndex + 1), FText::AsNumber(All.Num())), W / 2, Y, Mute, 0.9f, true);
+	Y += LineH(0.9f);
+	Text(M.Title.ToUpper(), W / 2, Y, Bone, 2.f, true, true, W * 0.8f);
+	Y += LineH(2.f, true) + 2 * Ui;
+	Text(FText::Format(LOCTEXT("CampHudGoal", "Цель: {0}"), M.Goal), W / 2, Y, Hazard, 1.1f, true, true, W - 2 * Pad);
+	Y += LineH(1.1f, true) + 6 * Ui;
+	const ERTVehicleType Ride = M.bAnyVehicle ? Selected : M.Vehicle;
+	const FText RideName = ARTKrab::Spec(Ride).Name.ToUpper();
+	const FText RideLine = M.bAnyVehicle
+		? FText::Format(LOCTEXT("CampHudRideAny", "Машина: {0} — та, что выбрана на верфи"), RideName)
+		: FText::Format(LOCTEXT("CampHudRide", "Машина: {0}"), RideName);
+	Text(RideLine, W / 2, Y, Bone, 0.95f, true, false, W - 2 * Pad);
+	Y += LineH(0.95f) + 4 * Ui;
+	if (bFinal)
+	{
+		Text(FText::Format(LOCTEXT("CampHudYourChoice", "Твой выбор: {0}"), RTCampaign::ChoiceTitle(Pick)), W / 2, Y, Hazard, 0.95f, true, false, W - 2 * Pad);
+		Y += LineH(0.95f) + 4 * Ui;
+	}
+	Y += 10 * Ui;
+
+	// Кнопки внизу: «Назад» слева, «В бой» справа, «изменить выбор» посередине (только финал)
+	const float BtnH = LineH(1.2f, true) + LineH(0.75f) + 24 * Ui;
+	const FBox2D BackBox = UiBox(Pad, H - Pad - BtnH, FMath::Min(260 * Ui, W * 0.22f), BtnH);
+	const float GoW = FMath::Min(420 * Ui, W * 0.3f);
+	const FBox2D GoBox = UiBox(W - Pad - GoW, H - Pad - BtnH, GoW, BtnH);
+	const bool bBack = MenuButton(BackBox, LOCTEXT("CampHudBriefBack", "НАЗАД"), LOCTEXT("CampHudBriefBackSub", "к списку боёв · Esc"), ColCampBack, true);
+	const bool bGo = MenuButton(GoBox, LOCTEXT("CampHudGo", "В БОЙ"), LOCTEXT("CampHudGoSub", "Enter"), ColCampGo, true);
+	bool bChange = false;
+	if (bFinal)
+	{
+		const float Cw = FMath::Min(300 * Ui, W * 0.2f);
+		const float Ch = LineH(0.85f) + 16 * Ui;
+		const FBox2D ChangeBox = UiBox(W / 2 - Cw / 2, H - Pad - Ch, Cw, Ch);
+		FillBox(ChangeBox, ColCampBack);
+		Frame(ChangeBox, ColCampFaint, 1.5f * Ui);
+		Text(LOCTEXT("CampHudChange", "изменить выбор"), W / 2, ChangeBox.Min.Y + 8 * Ui, Bone, 0.85f, true, false, Cw - 16 * Ui);
+		bChange = Hit(ChangeBox);
+	}
+
+	// Реплики брифинга карточкой между шапкой и кнопками
+	const float ColW = FMath::Min(W * 0.76f, 1500 * Ui);
+	const float Room = GoBox.Min.Y - 14 * Ui - Y - 28 * Ui;
+	const float K = FitLines(M.Briefing, ColW, Room, 1.35f, Pick);
+	const float Need = SpeakLines(M.Briefing, 0, 0, ColW, K, Pick, false);
+	if (Need > 0)
+	{
+		const FBox2D Card = UiBox(W / 2 - ColW / 2 - 18 * Ui, Y, ColW + 36 * Ui, Need + 28 * Ui);
+		FillBox(Card, PanelBg);
+		Frame(Card, ColCampFaint, 1.5f * Ui);
+		SpeakLines(M.Briefing, W / 2 - ColW / 2, Y + 14 * Ui, ColW, K, Pick, true);
+	}
+
+	bool bEnter = false, bEsc = false;
+	if (PC && bOk)
+	{
+		bEnter = KeyHit(PC, EKeys::Enter) || KeyHit(PC, EKeys::SpaceBar);
+		bEsc = KeyHit(PC, EKeys::Escape);
+	}
+	if (!bOk) return;
+	if (bGo || bEnter)
+	{
+		StartCampaignBattle(Match, CampIndex);
+		return;
+	}
+	if (bChange)
+	{
+		UiClick();
+		OpenCamp(ERTCampScreen::Choice);
+		return;
+	}
+	if (bBack || bEsc)
+	{
+		UiClick();
+		OpenCamp(ERTCampScreen::List);
+	}
+}
+
+void ARTHUD::DrawCampResult(ARTMatch* Match)
+{
+	const TArray<FRTMission>& All = RTCampaign::Missions();
+	if (!All.IsValidIndex(ResultMission))
+	{
+		DrawResult(Match);
+		return;
+	}
+	const FRTMission& M = All[ResultMission];
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const float Pad = 16 * Ui;
+	URTSave* Data = GetSave();
+	APlayerController* PC = GetOwningPlayerController();
+	const bool bOk = StateAge > 1.0; // палец, стрелявший в последнюю секунду, не жмёт кнопку сам
+	const bool bFinal = ResultMission == RTCampFinal;
+	FillBox(UiBox(0, 0, W, H), ColCampShade);
+
+	FText Title = LOCTEXT("CampHudDraw", "НИЧЬЯ");
+	FLinearColor TitleCol = Hazard;
+	if (bResultWin) { Title = LOCTEXT("CampHudWin", "ПОБЕДА"); TitleCol = Ready; }
+	else if (Match->Winner >= 0) { Title = LOCTEXT("CampHudLose", "ПОРАЖЕНИЕ"); TitleCol = FLinearColor(0.9f, 0.2f, 0.08f); }
+
+	float Y = H * 0.04f;
+	Text(FText::Format(LOCTEXT("CampHudResultOf", "Бой {0} из {1} · {2}"), FText::AsNumber(ResultMission + 1), FText::AsNumber(All.Num()), M.Title), W / 2, Y, Mute, 0.95f, true, false, W - 2 * Pad);
+	Y += LineH(0.95f);
+	Text(Title, W / 2, Y, TitleCol, 2.4f, true, true, W - 2 * Pad);
+	Y += LineH(2.4f, true);
+	Text(FText::Format(LOCTEXT("CampHudScore", "МЫ {0} : {1} ОНИ"), FText::AsNumber(FMath::FloorToInt(Match->Score[My])), FText::AsNumber(FMath::FloorToInt(Match->Score[1 - My]))),
+		W / 2, Y, Bone, 1.1f, true, true);
+	Y += LineH(1.1f, true) + 14 * Ui;
+
+	// Кнопки внизу, над ними лом
+	const float BtnH = LineH(1.2f, true) + LineH(0.75f) + 24 * Ui;
+	const float BtnY = H - Pad - BtnH;
+	const float Bw = FMath::Min(420 * Ui, W * 0.32f);
+	const float ScrapY = BtnY - 14 * Ui - LineH(1.3f, true) - LineH(0.85f);
+	Text(FText::Format(LOCTEXT("CampHudScrap", "ЛОМ +{0}"), FText::AsNumber(Match->ScrapEarned)), W / 2, ScrapY, Hazard, 1.3f, true, true);
+	Text(FText::Format(LOCTEXT("CampHudScrapTotal", "Всего лома: {0}"), FText::AsNumber(Data->Scrap)), W / 2, ScrapY + LineH(1.3f, true), Mute, 0.85f, true);
+
+	// Продолжение истории карточкой
+	const TArray<FRTLine>& Story = bResultWin ? M.AfterWin : M.AfterLose;
+	const float ColW = FMath::Min(W * 0.72f, 1400 * Ui);
+	const float Room = ScrapY - 14 * Ui - Y - 28 * Ui;
+	const float K = FitLines(Story, ColW, Room, 1.3f, ResultChoice);
+	const float Need = SpeakLines(Story, 0, 0, ColW, K, ResultChoice, false);
+	if (Need > 0)
+	{
+		const FBox2D Card = UiBox(W / 2 - ColW / 2 - 18 * Ui, Y, ColW + 36 * Ui, Need + 28 * Ui);
+		FillBox(Card, PanelBg);
+		Frame(Card, ColCampFaint, 1.5f * Ui);
+		SpeakLines(Story, W / 2 - ColW / 2, Y + 14 * Ui, ColW, K, ResultChoice, true);
+	}
+
+	// Победа в финале → концовка; победа → следующий бой; поражение или ничья → ещё раз
+	const bool bToEnding = bResultWin && bFinal;
+	const bool bHasNext = bResultWin && !bFinal && All.IsValidIndex(ResultMission + 1);
+	bool bMain = false, bYard = false;
+	if (bToEnding)
+	{
+		bMain = MenuButton(UiBox(W / 2 - Bw / 2, BtnY, Bw, BtnH), LOCTEXT("CampHudToEnding", "ДАЛЬШЕ"), LOCTEXT("CampHudToEndingSub", "чем всё кончилось · Enter"), ColCampGo, true);
+	}
+	else
+	{
+		bYard = MenuButton(UiBox(W / 2 - 12 * Ui - Bw, BtnY, Bw, BtnH), LOCTEXT("CampHudToYard", "НА ВЕРФЬ"), LOCTEXT("CampHudToYardSub", "броня и машины · Esc"), ColCampBack, true);
+		const FText MainLabel = bHasNext ? LOCTEXT("CampHudNextFight", "СЛЕДУЮЩИЙ БОЙ")
+			: bResultWin ? LOCTEXT("CampHudToList", "К СПИСКУ БОЁВ")
+			: LOCTEXT("CampHudRetry", "ЕЩЁ РАЗ");
+		bMain = MenuButton(UiBox(W / 2 + 12 * Ui, BtnY, Bw, BtnH), MainLabel, LOCTEXT("CampHudMainSub", "Enter"), bResultWin ? ColCampMain : ColCampGo, true);
+	}
+	if (PC)
+	{
+		if (KeyHit(PC, EKeys::Enter) || KeyHit(PC, EKeys::SpaceBar)) bMain = true;
+		if (KeyHit(PC, EKeys::Escape))
+		{
+			if (bToEnding) bMain = true;
+			else bYard = true;
+		}
+	}
+	if (!bOk) return;
+	if (bMain && bToEnding)
+	{
+		UiClick();
+		bShowEnding = true;
+		CampAge = 0;
+		return;
+	}
+	if (bMain && bResultWin)
+	{
+		UiClick();
+		Match->ReturnToShipyard();
+		if (bHasNext)
+		{
+			CampIndex = ResultMission + 1;
+			OpenCamp((CampIndex == RTCampFinal && Data->CampaignChoice < 0) ? ERTCampScreen::Choice : ERTCampScreen::Briefing);
+		}
+		else
+		{
+			OpenCamp(ERTCampScreen::List);
+		}
+		return;
+	}
+	if (bMain)
+	{
+		// Тот же бой заново: через верфь, чтобы бой собрался с нуля
+		const int32 Again = ResultMission;
+		Match->ReturnToShipyard();
+		StartCampaignBattle(Match, Again);
+		return;
+	}
+	if (bYard)
+	{
+		UiClick();
+		OpenCamp(ERTCampScreen::None);
+		Match->ReturnToShipyard();
+	}
+}
+
+void ARTHUD::DrawEnding(ARTMatch* Match)
+{
+	const float W = Canvas->ClipX, H = Canvas->ClipY;
+	const float Pad = 16 * Ui;
+	URTSave* Data = GetSave();
+	APlayerController* PC = GetOwningPlayerController();
+	const bool bOk = StateAge > 1.0 && CampAge > 0.5;
+	const int32 EndIdx = FMath::Clamp(Data->CampaignEnding >= 0 ? Data->CampaignEnding : ResultChoice, 0, 1);
+	FillBox(UiBox(0, 0, W, H), FLinearColor(0.f, 0.f, 0.f, 0.96f));
+
+	float Y = H * 0.05f;
+	Text(LOCTEXT("CampHudEndingHead", "КАМПАНИЯ ПРОЙДЕНА · КОНЦОВКА"), W / 2, Y, Mute, 0.95f, true, false, W - 2 * Pad);
+	Y += LineH(0.95f) + 4 * Ui;
+	Text(RTCampaign::EndingTitle(EndIdx).ToUpper(), W / 2, Y, Hazard, 2.2f, true, true, W - 2 * Pad);
+	Y += LineH(2.2f, true) + 16 * Ui;
+
+	const float BtnH = LineH(1.2f, true) + LineH(0.75f) + 24 * Ui;
+	const float Bw = FMath::Min(420 * Ui, W * 0.32f);
+	const FBox2D YardBox = UiBox(W / 2 - Bw / 2, H - Pad - BtnH, Bw, BtnH);
+	bool bGo = MenuButton(YardBox, LOCTEXT("CampHudEndToYard", "НА ВЕРФЬ"), LOCTEXT("CampHudEndToYardSub", "Enter"), ColCampBack, true);
+
+	const TArray<FRTLine>& Story = RTCampaign::Ending(EndIdx);
+	const float ColW = FMath::Min(W * 0.7f, 1300 * Ui);
+	const float Room = YardBox.Min.Y - 20 * Ui - Y;
+	const float K = FitLines(Story, ColW, Room, 1.5f, EndIdx);
+	const float Need = SpeakLines(Story, 0, 0, ColW, K, EndIdx, false);
+	SpeakLines(Story, W / 2 - ColW / 2, Y + FMath::Max(0.f, (Room - Need) / 2), ColW, K, EndIdx, true);
+
+	if (PC && (KeyHit(PC, EKeys::Enter) || KeyHit(PC, EKeys::SpaceBar) || KeyHit(PC, EKeys::Escape))) bGo = true;
+	if (bGo && bOk)
+	{
+		UiClick();
+		bShowEnding = false;
+		OpenCamp(ERTCampScreen::None);
+		Match->ReturnToShipyard();
+	}
+}
+
 // ---------------------------------------------------------------- верфь
 
 void ARTHUD::DrawShipyard(ARTMatch* Match)
@@ -442,7 +1109,27 @@ void ARTHUD::DrawShipyard(ARTMatch* Match)
 	float Y = H * 0.03f;
 	Text(LOCTEXT("HudTitle", "РЖАВЫЙ ПРИЛИВ"), W / 2, Y, Bone, 2.f, true, true, W * 0.6f);
 	Y += LineH(2.f, true);
-	Text(LOCTEXT("HudShipyard", "ВЕРФЬ · выбери машину"), W / 2, Y, Mute, 0.95f, true);
+	{
+		// Кампания пройдена: рядом с подписью — маленький значок полученной концовки
+		const FText YardSub = LOCTEXT("HudShipyard", "ВЕРФЬ · выбери машину");
+		if (Data->CampaignEnding >= 0)
+		{
+			const FText Badge = FText::Format(LOCTEXT("CampHudBadge", "кампания пройдена · {0}"), RTCampaign::EndingTitle(FMath::Clamp(Data->CampaignEnding, 0, 1)));
+			const float SubW = (float)Measure(YardSub, 0.95f).X;
+			const float BadgeW = (float)Measure(Badge, 0.75f).X + 20 * Ui;
+			const float SubX = W / 2 - (SubW + 16 * Ui + BadgeW) / 2;
+			const float SubL = LineH(0.95f), BadgeH = LineH(0.75f) + 6 * Ui;
+			Text(YardSub, SubX, Y, Mute, 0.95f);
+			const FBox2D BadgeBox = UiBox(SubX + SubW + 16 * Ui, Y + (SubL - BadgeH) / 2, BadgeW, BadgeH);
+			FillBox(BadgeBox, FLinearColor(0.3f, 0.18f, 0.01f, 0.85f));
+			Frame(BadgeBox, Hazard, 1.5f * Ui);
+			Text(Badge, BadgeBox.Min.X + 10 * Ui, BadgeBox.Min.Y + 3 * Ui, Hazard, 0.75f);
+		}
+		else
+		{
+			Text(YardSub, W / 2, Y, Mute, 0.95f, true);
+		}
+	}
 	Y += LineH(0.95f) + 14 * Ui;
 	Text(FText::Format(LOCTEXT("HudRecord", "Боёв {0} · побед {1}"), FText::AsNumber(Data->MatchesPlayed), FText::AsNumber(Data->Wins)), Pad, Pad, Mute, 0.85f);
 
@@ -542,10 +1229,30 @@ void ARTHUD::DrawShipyard(ARTMatch* Match)
 		: bCanBuy
 			? FText::Format(LOCTEXT("HudArmorNow", "сейчас +{0} % · клавиша U"), FText::AsNumber(ArmorLvl * 20))
 			: FText::Format(LOCTEXT("HudArmorLack", "не хватает {0} лома · сейчас +{1} %"), FText::AsNumber(Cost - Data->Scrap), FText::AsNumber(ArmorLvl * 20));
-	const FBox2D UpBox = UiBox(X0, BtnY, RowW * 0.6f, BtnH);
+	// Один на телефоне — в ряду ещё кнопка «Кампания»: броня | кампания | в бой. По сети кампании нет
+	const bool bSolo = NetMode == NM_Standalone;
+	const FBox2D UpBox = UiBox(X0, BtnY, RowW * (bSolo ? 0.42f : 0.6f), BtnH);
 	if (MenuButton(UpBox, UpLabel, UpSub, FLinearColor(0.03f, 0.15f, 0.17f, 0.9f), bCanBuy) && bReady) BuyArmor();
 
-	const FBox2D GoBox = UiBox(X0 + RowW * 0.63f, BtnY, RowW * 0.37f, BtnH);
+	if (bSolo)
+	{
+		const int32 CampTotal = RTCampaign::Missions().Num();
+		const int32 CampNext = FMath::Max(0, Data->CampaignNext);
+		const FText CampSub = CampNext >= CampTotal
+			? LOCTEXT("CampHudBtnDone", "пройдена")
+			: FText::Format(LOCTEXT("CampHudBtnSub", "бой {0} из {1}"), FText::AsNumber(CampNext + 1), FText::AsNumber(CampTotal));
+		const FBox2D CampBox = UiBox(X0 + RowW * 0.45f, BtnY, RowW * 0.26f, BtnH);
+		const bool bCamp = MenuButton(CampBox, LOCTEXT("CampHudBtn", "КАМПАНИЯ"), CampSub, ColCampMain, true);
+		Frame(CampBox, Hazard, 3.f * Ui);
+		if (bCamp && bReady)
+		{
+			UiClick();
+			OpenCamp(ERTCampScreen::List);
+			return;
+		}
+	}
+
+	const FBox2D GoBox = bSolo ? UiBox(X0 + RowW * 0.74f, BtnY, RowW * 0.26f, BtnH) : UiBox(X0 + RowW * 0.63f, BtnY, RowW * 0.37f, BtnH);
 	// По сети бой начинает хозяин игры — сразу у всех
 	if (bGuest) MenuButton(GoBox, LOCTEXT("HudWaitHost", "ЖДЁМ ХОЗЯИНА"), LOCTEXT("HudWaitHostSub", "бой начнёт тот, кто создал игру"), FLinearColor(0.63f, 0.13f, 0.03f, 0.9f), false);
 	else if (MenuButton(GoBox, LOCTEXT("HudGo", "В БОЙ"), NetMode == NM_Standalone ? LOCTEXT("HudGoSub", "Enter") : LOCTEXT("HudGoSubNet", "начать у всех игроков"), FLinearColor(0.63f, 0.13f, 0.03f, 0.9f), true) && bReady) bGo = true;
@@ -914,8 +1621,10 @@ void ARTHUD::DrawScoreboard(ARTMatch* Match)
 
 	// Полоса до победы: наша растёт от середины влево, их — вправо
 	const float Half = Pw / 2 - 14 * Ui;
-	const float Ko = (float)FMath::Clamp(Match->Score[My] / ARTMatch::ScoreToWin, 0.0, 1.0);
-	const float Kt = (float)FMath::Clamp(Match->Score[1 - My] / ARTMatch::ScoreToWin, 0.0, 1.0);
+	// Порог этого боя: в кампании свой
+	const double WinAt = FMath::Max(1.0, Match->WinScore);
+	const float Ko = (float)FMath::Clamp(Match->Score[My] / WinAt, 0.0, 1.0);
+	const float Kt = (float)FMath::Clamp(Match->Score[1 - My] / WinAt, 0.0, 1.0);
 	FillBox(UiBox(W / 2 - Half, Y, Half * 2, Bh), FLinearColor(0.f, 0.f, 0.f, 0.55f));
 	FillBox(UiBox(W / 2 - Half * Ko, Y, Half * Ko, Bh), ColOurs);
 	FillBox(UiBox(W / 2, Y, Half * Kt, Bh), ColTheirs);
@@ -942,6 +1651,17 @@ void ARTHUD::DrawScoreboard(ARTMatch* Match)
 		}
 		Text(UiLetter(B.Name), C.X, C.Y - LetterH / 2, Col, 1.f, true, true);
 		if (B.bFlooded) Wave(FVector2D(C.X, C.Y + R + 10 * Ui), R * 1.6f, ColWater);
+	}
+
+	// Кампания: цель боя короткой строкой под маяками
+	const FText GoalNow = Match->Mission >= 0 ? CampGoalNow(Match) : FText::GetEmpty();
+	if (!GoalNow.IsEmpty())
+	{
+		const float Gy = Cy + R + 18 * Ui;
+		const float Gl = LineH(0.85f);
+		const float Gw = FMath::Min((float)Measure(GoalNow, 0.85f).X + 24 * Ui, Pw);
+		Panel(W / 2 - Gw / 2, Gy, Gw, Gl + 8 * Ui);
+		Text(GoalNow, W / 2, Gy + 4 * Ui, Hazard, 0.85f, true, false, Gw - 16 * Ui);
 	}
 }
 
@@ -1019,6 +1739,31 @@ void ARTHUD::DrawFeed(float Top)
 	}
 }
 
+void ARTHUD::DrawRadio(float Top)
+{
+	if (Radio.Num() == 0) return;
+	const float W = Canvas->ClipX;
+	const float Pad = 16 * Ui;
+	// Слева под панелью машины: центр занят табло, баннером фазы и прицелом, справа — прилив, лента событий и кнопки
+	const float ScoreW = FMath::Min(360 * Ui, W * 0.34f);
+	const float Bw = FMath::Clamp(W / 2 - ScoreW / 2 - 2 * Pad, 200 * Ui, W * 0.4f);
+	const float Inner = Bw - 26 * Ui;
+	const float Scale = 1.1f;
+	float Y = Top;
+	for (const FRadioLine& Item : Radio)
+	{
+		// ~5 с видно, потом за секунду гаснет
+		const float A = FMath::Clamp((float)(RTRadioTime - Item.Age), 0.f, 1.f);
+		const float Bh = SpeakLine(Item.Line, 0, 0, Inner, Scale, A, false) + 14 * Ui;
+		FillBox(UiBox(Pad, Y, Bw, Bh), FLinearColor(PanelBg.R, PanelBg.G, PanelBg.B, PanelBg.A * A));
+		FLinearColor Edge = RTCampaign::SpeakerColor(Item.Line.Who);
+		Edge.A *= A;
+		FillBox(UiBox(Pad, Y, 4 * Ui, Bh), Edge);
+		SpeakLine(Item.Line, Pad + 14 * Ui, Y + 7 * Ui, Inner, Scale, A, true);
+		Y += Bh + 8 * Ui;
+	}
+}
+
 void ARTHUD::DrawRespawn(ARTMatch* Match)
 {
 	if (Match->PlayerRespawnIn <= 0) return;
@@ -1074,12 +1819,14 @@ void ARTHUD::DrawMatch(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
 	if (Match) DrawMarkers(Tank, Tide, Match);
 
 	// Машина: имя, состояние, прочность, скорость, вода
+	float LeftBottom = Pad;
 	{
 		const float Pw = FMath::Min(320 * Ui, W * 0.3f);
 		const float L1 = LineH(1.1f, true), L2 = LineH(0.85f);
 		const float HpH = 10 * Ui;
 		const float Ph = 10 * Ui + L1 + 6 * Ui + HpH + 6 * Ui + 2 * L2 + 12 * Ui;
 		Panel(Pad, Pad, Pw, Ph);
+		LeftBottom = Pad + Ph;
 		FText StateText = LOCTEXT("Land", "СУША");
 		FLinearColor StateCol(0.4f, 0.55f, 0.25f);
 		switch (Tank->State)
@@ -1141,6 +1888,8 @@ void ARTHUD::DrawMatch(ARTKrab* Tank, ARTTide* Tide, ARTMatch* Match)
 	// Табло: таймер, счёт, маяки; лента событий под приливом
 	if (Match) DrawScoreboard(Match);
 	DrawFeed(RightBottom + 10 * Ui);
+	// Рация кампании — под панелью машины
+	DrawRadio(LeftBottom + 10 * Ui);
 
 	// Баннер смены фазы, отметка попадания, сообщение
 	if (BannerT > 0)
@@ -1202,8 +1951,9 @@ void ARTHUD::DrawHUD()
 	if (!Tank || !Tide) return;
 	Bind(Tank, Tide, Match);
 	My = Tank->Team == 1 ? 1 : 0;
-	// Выбор с верфи знает сервер: по нему он соберёт нашу машину в начале боя
-	Tank->SetLoadout(Selected, GetSave()->ArmorLevel);
+	// Выбор с верфи знает сервер: по нему он соберёт нашу машину в начале боя. В бою кампании машину задаёт бой
+	const bool bCampFight = Match && Match->Mission >= 0 && Match->State != ERTMatchState::Shipyard;
+	Tank->SetLoadout(bCampFight ? Match->PlayerType : Selected, GetSave()->ArmorLevel);
 
 	// Один масштаб на весь интерфейс: на телефоне 6" текст крупный
 	Ui = FMath::Clamp(Canvas->ClipY / 640.f, 1.f, 2.8f);
@@ -1216,7 +1966,10 @@ void ARTHUD::DrawHUD()
 	HitT -= Dt;
 	BannerT -= Dt;
 	NoticeT -= Dt;
+	CampAge += Dt;
 	for (FFeedLine& Line : Feed) Line.Age += Dt;
+	for (FRadioLine& Item : Radio) Item.Age += Dt;
+	Radio.RemoveAll([](const FRadioLine& Old) { return Old.Age > RTRadioTime; });
 
 	// Сеть: удалось ли подключение, не пропала ли связь
 	const ENetMode NetMode = GetNetMode();
@@ -1262,11 +2015,21 @@ void ARTHUD::DrawHUD()
 	switch (State)
 	{
 	case ERTMatchState::Shipyard:
-		if (Match && (bNetScreen || (!GNetJoinAddr.IsEmpty() && NetMode == NM_Standalone))) DrawNet(Match);
-		else if (Match) DrawShipyard(Match);
+		if (!Match) break;
+		if (NetMode != NM_Standalone) CampScreen = ERTCampScreen::None; // кампания — только одному
+		if (bNetScreen || (!GNetJoinAddr.IsEmpty() && NetMode == NM_Standalone)) DrawNet(Match);
+		// Вступление при первом запуске (автосъёмка -RTShots его не показывает)
+		else if (NetMode == NM_Standalone && !bNoSave && !GetSave()->bIntroSeen) DrawIntro();
+		else if (CampScreen == ERTCampScreen::List) DrawCampList();
+		else if (CampScreen == ERTCampScreen::Choice) DrawCampChoice();
+		else if (CampScreen == ERTCampScreen::Briefing) DrawBriefing(Match);
+		else DrawShipyard(Match);
 		break;
 	case ERTMatchState::Finished:
-		if (Match) DrawResult(Match);
+		if (!Match) break;
+		if (ResultMission < 0) DrawResult(Match);
+		else if (bShowEnding) DrawEnding(Match);
+		else DrawCampResult(Match);
 		break;
 	default:
 		DrawMatch(Tank, Tide, Match);

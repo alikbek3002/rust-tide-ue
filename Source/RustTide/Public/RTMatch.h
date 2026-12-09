@@ -4,6 +4,7 @@
 #include "GameFramework/Actor.h"
 #include "RTKrab.h"
 #include "RTIsland.h"
+#include "RTCampaign.h"
 #include "RTMatch.generated.h"
 
 class ARTBot;
@@ -80,8 +81,11 @@ public:
 
 	// ---- Состояние (читает интерфейс)
 	ERTMatchState State = ERTMatchState::Shipyard;
-	static constexpr double MatchLength = 300;  // с
+	static constexpr double MatchLength = 300;  // с, обычный бой
 	static constexpr double ScoreToWin = 700;   // очков: досрочная победа только при полном перевесе; обычно решает таймер
+	/** Длина и порог очков этого боя: в кампании свои, в обычном бою — MatchLength и ScoreToWin. */
+	double Length = MatchLength;
+	double WinScore = ScoreToWin;
 	double TimeLeft = MatchLength;
 	double Score[2] = { 0, 0 };
 	int32 Winner = -1;                          // после боя: 0 игрок, 1 враги, −1 ничья
@@ -108,6 +112,25 @@ public:
 	// ---- Команды от меню
 	void StartMatch(ERTVehicleType InPlayerType);
 	void ReturnToShipyard();
+
+	// ---- Кампания (только одиночная игра)
+	/** Начать бой кампании номер Index (0–4). InChoice — выбор перед финалом (0 или 1), для остальных боёв −1. */
+	void StartCampaign(int32 Index, int32 InChoice, ERTVehicleType InPlayerType);
+	/** Номер боя кампании, который идёт или только что закончился; −1 — обычный бой. */
+	int32 Mission = -1;
+	/** Выбор в финале: −1 нет, 0 «Код Сухова», 1 «Сигнал Смотрителя». */
+	int32 Choice = -1;
+	const FRTMission* CurrentMission() const;
+	/** Прогресс цели для экрана: сколько ящиков у команды (цель Crates) или сколько секунд подряд держим все маяки (AllBeacons). */
+	int32 GoalCrates[2] = { 0, 0 };
+	double HoldAll = 0;
+	/** Реплика рации в бою кампании (звучит один раз). Интерфейс показывает её с именем и цветом говорящего. */
+	DECLARE_MULTICAST_DELEGATE_OneParam(FRTRadio, const FRTLine&);
+	FRTRadio OnRadio;
+	/** Только для проверки (-RTDebug, клавиши 9 и 8): сразу закончить бой победой (0) или поражением (1). */
+	void DebugFinish(int32 InWinner) { if (HasAuthority() && State == ERTMatchState::Playing) Finish(InWinner); }
+	/** Сила вражеских ботов: >1 — медленнее реагируют и чаще мажут. Читает ARTBot. */
+	double FoeHandicap = 1.2;
 
 	// ---- События для интерфейса и звука
 	DECLARE_MULTICAST_DELEGATE_OneParam(FRTMatchState, ERTMatchState);
@@ -183,6 +206,20 @@ private:
 	void UpdateRespawns(double Dt);
 	/** Заглохший в воде «Бульдозер» через TowDelay секунд переезжает на ближайшее сухое место. */
 	void UpdateTows(double Dt);
-	void Finish();
+	/** Конец боя. Forced: 0 или 1 — победитель по цели кампании, −1 ничья; −2 — по очкам. */
+	void Finish(int32 Forced = -2);
+	/** Общий старт боя: обычного (Mission = −1) и кампании. */
+	void BeginMatch(ERTVehicleType InPlayerType);
+	// ---- Кампания: ход боя
+	int32 CuePhase = 0;          // последняя фаза воды, о которой уже сказали
+	double Elapsed = 0;          // с с начала боя
+	TArray<bool> CueDone;        // какие реплики уже прозвучали
+	bool bAllWas = false;        // в прошлом кадре все маяки были наши
+	/** Произошло событие: проверить реплики, которые на него ждут. */
+	void Cue(ERTCue When, double Arg = 0);
+	void UpdateCampaign(double Dt);
+	/** Длительности фаз воды обычного боя: возвращаем их после кампании. */
+	TArray<float> DefaultPhases;
+	void ApplyPhases(const TArray<float>& Durations);
 	void HandleDeath(ARTKrab* Victim, ARTKrab* Killer);
 };
